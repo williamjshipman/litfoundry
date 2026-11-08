@@ -25,6 +25,7 @@ dependencies = [
     "flask-jwt-extended>=4.5.0",
     "flask-cors>=4.0.0",
     "argon2-cffi>=23.1.0",
+    "python-dateutil>=2.8.0",
 ]
 
 [project.optional-dependencies]

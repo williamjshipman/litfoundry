@@ -353,10 +353,10 @@ def _apply_windows_dacl_recursive(path: Path, sids_to_add: list, sid_names: list
                 logger.debug(f"Skipping symlink: {item}")
                 continue
 
-            if item.is_dir(follow_symlinks=False):  # type: ignore[call-arg]
+            if item.is_dir():
                 # Recurse into subdirectory
                 _apply_windows_dacl_recursive(item, sids_to_add, sid_names)
-            elif item.is_file(follow_symlinks=False):  # type: ignore[call-arg]
+            elif item.is_file():
                 # Apply to file
                 try:
                     sd = win32security.GetFileSecurity(
