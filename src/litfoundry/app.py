@@ -80,6 +80,7 @@ def create_app(config: dict | None = None) -> Flask:
 
     # Register blueprints
     from litfoundry.api import admin, health, auth, ad_directory, projects, jobs
+    from litfoundry.api.frontend import setup_frontend_routes
 
     app.register_blueprint(health.bp)
     app.register_blueprint(admin.bp)
@@ -89,6 +90,9 @@ def create_app(config: dict | None = None) -> Flask:
     app.register_blueprint(projects.bp)
     app.register_blueprint(projects.users_bp)
     app.register_blueprint(jobs.jobs_bp)
+    
+    # Setup frontend SPA shell routes (must be after all other routes so it matches last)
+    setup_frontend_routes(app)
 
     # Setup middleware (proxy handling, host allowlist, and CORS)
     from litfoundry.middleware import setup_middleware
