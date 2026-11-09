@@ -2,19 +2,22 @@
   "vue": {
     "version": "3.4.21",
     "files": {
-      "vue.runtime.esm-browser.prod.js": "sha256:placeholder_vue"
+      "LICENSE-vue": "1bb85cc9b13b81ef41c81c51866172fc345e0503c86726a6755b796590b70175",
+      "vue.runtime.esm-browser.prod.js": "a813f87ab4775b21462faa2a02aafa95442dbfd79dd8dd9ea56d5b2a605b709c"
     }
   },
   "axios": {
     "version": "1.6.7",
     "files": {
-      "axios.min.js": "sha256:placeholder_axios"
+      "LICENSE-axios": "82761059eaedacb3356803aea8a170d8298609f91b14fc32ee1bfb40d690183c",
+      "axios.min.js": "3434b67595c68071824e142d077ce7e105d40ac40b15164896d11e54078d0213"
     }
   },
   "echarts": {
     "version": "5.4.3",
     "files": {
-      "echarts.min.js": "sha256:placeholder_echarts"
+      "LICENSE-echarts": "9ef11df57e751e8c6d10d54e1855c64d316627bbe89e73326de7e3ccdb8184aa",
+      "echarts.min.js": "1156429a16a38cb8604dcc6518c19406d4226142d908f8edd2e3531443c54d19"
     }
   }
 }

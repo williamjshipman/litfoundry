@@ -92,15 +92,15 @@ def main(mode: str = "fetch"):
             for file_name, expected_hash in config.get("files", {}).items():
                 file_path = vendor_dir / file_name
                 if not file_path.exists():
-                    print(f"  ✗ {file_name}: file not found", file=sys.stderr)
+                    print(f"  [MISSING] {file_name}: file not found", file=sys.stderr)
                     all_valid = False
                     continue
                 
                 actual = hashlib.sha256(file_path.read_bytes()).hexdigest()
                 if actual == expected_hash:
-                    print(f"  ✓ {file_name}")
+                    print(f"  [OK] {file_name}")
                 else:
-                    print(f"  ✗ {file_name}: checksum mismatch", file=sys.stderr)
+                    print(f"  [MISMATCH] {file_name}: checksum mismatch", file=sys.stderr)
                     all_valid = False
         
         return all_valid
@@ -129,7 +129,7 @@ def main(mode: str = "fetch"):
             output_path = vendor_dir / output_name
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_bytes(content)
-            print(f"  ✓ {output_name}")
+            print(f"  [OK] {output_name}")
             
             # Record in lock file
             lock_entry["files"][output_name] = hashlib.sha256(content).hexdigest()
