@@ -331,6 +331,111 @@ export function ProjectWorkspacePage(props) {
     loadProject();
   }
 
+  // Render history/settings tab
+  const renderHistorySettingsTab = () => {
+    if (!project.value) {
+      return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
+    }
+
+    const isArchived = project.value.state === 'archived';
+    const isDeleting = project.value.state === 'deleting';
+
+    return h('div', { class: 'history-settings-tab' }, [
+      h('h3', { class: 'text-xl font-bold text-gray-900 mb-6' }, 'Project Actions'),
+      
+      h('div', { class: 'space-y-3' }, [
+        !isArchived && !isDeleting && h('button', {
+          class: 'w-full text-left px-4 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-900',
+          onClick: archiveProject,
+        }, 'Archive Project'),
+        
+        isArchived && !isDeleting && h('button', {
+          class: 'w-full text-left px-4 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-900',
+          onClick: unarchiveProject,
+        }, 'Unarchive Project'),
+
+        !isDeleting && h('button', {
+          class: 'w-full text-left px-4 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg',
+          onClick: deleteProject,
+        }, 'Delete Project'),
+      ]),
+    ]);
+  };
+
+  // Archive project
+  const archiveProject = async () => {
+    if (!confirm(`Archive "${project.value.title}"?`)) {
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/v1/projects/${projectId}/archive`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.message || 'Failed to archive project');
+      }
+
+      // Reload project
+      await loadProject();
+    } catch (err) {
+      error.value = err.message;
+      console.error('Failed to archive project:', err);
+    }
+  };
+
+  // Unarchive project
+  const unarchiveProject = async () => {
+    try {
+      const response = await fetch(`/api/v1/projects/${projectId}/unarchive`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.message || 'Failed to unarchive project');
+      }
+
+      // Reload project
+      await loadProject();
+    } catch (err) {
+      error.value = err.message;
+      console.error('Failed to unarchive project:', err);
+    }
+  };
+
+  // Delete project
+  const deleteProject = async () => {
+    const title = prompt(`To confirm deletion of "${project.value.title}", type the project title:`);
+    if (title !== project.value.title) {
+      alert('Project title does not match. Deletion cancelled.');
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/v1/projects/${projectId}?confirm=true`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.message || 'Failed to delete project');
+      }
+
+      // Redirect to home
+      window.history.pushState(null, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    } catch (err) {
+      error.value = err.message;
+      console.error('Failed to delete project:', err);
+    }
+  };
+
   return h('div', { class: 'project-workspace' }, [
     // Tab Navigation
     h('nav', { class: 'tabs' }, [
@@ -345,14 +450,14 @@ export function ProjectWorkspacePage(props) {
       h('button', {
         class: currentTab.value === 'history' ? 'tab-active' : '',
         onClick: () => currentTab.value = 'history',
-      }, 'History'),
+      }, 'History & Settings'),
     ]),
 
     // Tab Content
     h('div', { class: 'tab-content' }, [
       currentTab.value === 'overview' && renderOverviewTab(),
       currentTab.value === 'sharing' && SharingTab({ projectId, apiClient }),
-      currentTab.value === 'history' && h('div', 'Project History Tab'),
+      currentTab.value === 'history' && renderHistorySettingsTab(),
     ]),
   ]);
 }
