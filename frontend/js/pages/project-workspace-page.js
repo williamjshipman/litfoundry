@@ -2,7 +2,7 @@
  * Project workspace page with tabs for different sections.
  */
 
-import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
 /**
  * Sharing Tab Component
@@ -258,6 +258,78 @@ function SharingTab({ projectId, apiClient }) {
 export function ProjectWorkspacePage(props) {
   const { projectId, apiClient } = props;
   const currentTab = ref('overview');
+  const project = ref(null);
+  const loading = ref(true);
+  const error = ref(null);
+
+  // Load project details
+  const loadProject = async () => {
+    loading.value = true;
+    error.value = null;
+    try {
+      const response = await fetch(`/api/v1/projects/${projectId}`, {
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.message || 'Failed to load project');
+      }
+
+      const data = await response.json();
+      project.value = data;
+    } catch (err) {
+      error.value = err.message;
+      console.error('Failed to load project:', err);
+    } finally {
+      loading.value = false;
+    }
+  };
+
+  // Render overview tab
+  const renderOverviewTab = () => {
+    if (loading.value) {
+      return h('div', { class: 'p-4 text-gray-600' }, 'Loading...');
+    }
+
+    if (!project.value) {
+      return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
+    }
+
+    return h('div', { class: 'project-overview' }, [
+      h('div', { class: 'mb-8' }, [
+        h('h2', { class: 'text-2xl font-bold text-gray-900 mb-4' }, project.value.title),
+        project.value.description && h('p', { class: 'text-gray-600 mb-4' }, project.value.description),
+        project.value.research_questions && h('p', { class: 'text-gray-600' }, project.value.research_questions),
+      ]),
+
+      h('div', { class: 'bg-gray-50 p-4 rounded-lg' }, [
+        h('div', { class: 'grid grid-cols-2 md:grid-cols-4 gap-4' }, [
+          h('div', [
+            h('p', { class: 'text-sm text-gray-600' }, 'Owner'),
+            h('p', { class: 'text-lg font-semibold text-gray-900' }, project.value.owner_name || 'Unknown'),
+          ]),
+          h('div', [
+            h('p', { class: 'text-sm text-gray-600' }, 'State'),
+            h('p', { class: 'text-lg font-semibold text-gray-900' }, project.value.state),
+          ]),
+          h('div', [
+            h('p', { class: 'text-sm text-gray-600' }, 'Created'),
+            h('p', { class: 'text-lg font-semibold text-gray-900' }, new Date(project.value.created_at).toLocaleDateString()),
+          ]),
+          h('div', [
+            h('p', { class: 'text-sm text-gray-600' }, 'Updated'),
+            h('p', { class: 'text-lg font-semibold text-gray-900' }, new Date(project.value.updated_at).toLocaleDateString()),
+          ]),
+        ]),
+      ]),
+    ]);
+  };
+
+  // Load project on initial render
+  if (project.value === null && !loading.value) {
+    loadProject();
+  }
 
   return h('div', { class: 'project-workspace' }, [
     // Tab Navigation
@@ -278,7 +350,7 @@ export function ProjectWorkspacePage(props) {
 
     // Tab Content
     h('div', { class: 'tab-content' }, [
-      currentTab.value === 'overview' && h('div', 'Project Overview Tab'),
+      currentTab.value === 'overview' && renderOverviewTab(),
       currentTab.value === 'sharing' && SharingTab({ projectId, apiClient }),
       currentTab.value === 'history' && h('div', 'Project History Tab'),
     ]),
