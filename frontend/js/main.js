@@ -9,6 +9,8 @@ import { Router } from '/frontend/js/router.js';
 import { apiClient } from '/frontend/js/api-client.js';
 import HomePage from '/frontend/js/pages/home-page.js';
 import SignInPage from '/frontend/js/pages/sign-in-page.js';
+import NewProjectPage from '/frontend/js/pages/new-project-page.js';
+import { ProjectWorkspacePage } from '/frontend/js/pages/project-workspace-page.js';
 
 /**
  * Router component that handles client-side routing
@@ -18,6 +20,7 @@ const RouterComponent = defineComponent({
   setup() {
     const currentRoute = ref(null);
     const currentComponent = ref(null);
+    const routeParams = ref({});
     const router = new Router();
     
     // Update the current component based on the route
@@ -26,18 +29,31 @@ const RouterComponent = defineComponent({
       
       // Find the matching route
       let component = null;
+      let params = {};
+      
       if (path === '/') {
         component = HomePage;
       } else if (path === '/sign-in') {
         component = SignInPage;
-      } else {
-        // For now, show home page for unknown routes
-        // In a full implementation, this would show a 404 page
+      } else if (path === '/projects/new') {
+        component = NewProjectPage;
+      } else if (path.startsWith('/projects/')) {
+        // Extract project ID from /projects/{id}
+        const matches = path.match(/^\/projects\/([^/]+)\/?$/);
+        if (matches && matches[1]) {
+          component = ProjectWorkspacePage;
+          params = { projectId: matches[1], apiClient };
+        }
+      }
+      
+      // Default to home page for unknown routes
+      if (!component) {
         component = HomePage;
       }
       
       currentRoute.value = path;
       currentComponent.value = component;
+      routeParams.value = params;
     };
     
     // Listen for navigation events
@@ -58,11 +74,11 @@ const RouterComponent = defineComponent({
       
       // Check if it's a Vue component with setup
       if (Component.setup) {
-        return h(Component);
+        return h(Component, routeParams.value);
       }
       
-      // Otherwise it's a render function
-      return Component();
+      // Otherwise it's a function component
+      return Component(routeParams.value);
     };
   },
 });
