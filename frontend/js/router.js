@@ -62,9 +62,9 @@ class Route {
 export class Router {
   constructor() {
     this.routes = [
-      new Route('/', () => h('div', 'Home Page'), {}),
-      new Route('/sign-in', () => h('div', 'Sign In'), {}),
-      new Route('/not-found', () => h('div', 'Page Not Found'), {}),
+      new Route('/', null, {}),
+      new Route('/sign-in', null, {}),
+      new Route('/not-found', null, {}),
     ];
     this.currentPath = window.location.pathname;
   }

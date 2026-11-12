@@ -4,20 +4,81 @@
  * Initializes Vue runtime, router, API client, and mounts the app.
  */
 
-import { createApp, h } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { createApp, h, ref, onMounted, defineComponent } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 import { Router } from '/frontend/js/router.js';
 import { apiClient } from '/frontend/js/api-client.js';
+import HomePage from '/frontend/js/pages/home-page.js';
+import SignInPage from '/frontend/js/pages/sign-in-page.js';
+
+/**
+ * Router component that handles client-side routing
+ */
+const RouterComponent = defineComponent({
+  name: 'RouterView',
+  setup() {
+    const currentRoute = ref(null);
+    const currentComponent = ref(null);
+    const router = new Router();
+    
+    // Update the current component based on the route
+    const updateRoute = async () => {
+      const path = window.location.pathname;
+      
+      // Find the matching route
+      let component = null;
+      if (path === '/') {
+        component = HomePage;
+      } else if (path === '/sign-in') {
+        component = SignInPage;
+      } else {
+        // For now, show home page for unknown routes
+        // In a full implementation, this would show a 404 page
+        component = HomePage;
+      }
+      
+      currentRoute.value = path;
+      currentComponent.value = component;
+    };
+    
+    // Listen for navigation events
+    const handlePopState = () => {
+      updateRoute();
+    };
+    
+    onMounted(() => {
+      window.addEventListener('popstate', handlePopState);
+      updateRoute();
+    });
+    
+    return () => {
+      const Component = currentComponent.value;
+      if (!Component) {
+        return h('div', { class: 'p-4' }, 'Loading...');
+      }
+      
+      // Check if it's a Vue component with setup
+      if (Component.setup) {
+        return h(Component);
+      }
+      
+      // Otherwise it's a render function
+      return Component();
+    };
+  },
+});
 
 /**
  * Root component - the SPA shell
  */
 function AppShell() {
   return h('div', { class: 'app-container' }, [
-    h('header', { class: 'navbar' }, [
-      h('h1', 'LitFoundry'),
+    h('header', { class: 'navbar border-b border-gray-200 shadow' }, [
+      h('div', { class: 'max-w-7xl mx-auto px-4 py-4' }, [
+        h('h1', { class: 'text-2xl font-bold text-gray-900' }, 'LitFoundry'),
+      ]),
     ]),
-    h('main', { class: 'main-content' }, [
-      h('div', { id: 'router-view' }),
+    h('main', { class: 'main-content max-w-7xl mx-auto px-4 py-6' }, [
+      h(RouterComponent),
     ]),
   ]);
 }
@@ -44,10 +105,6 @@ async function main() {
   }
 
   const instance = app.mount(container);
-
-  // Initialize router
-  const router = new Router();
-  await router.init();
 }
 
 // Start the app when DOM is ready
