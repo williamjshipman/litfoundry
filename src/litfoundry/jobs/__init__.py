@@ -1,9 +1,13 @@
 """Background job queue and coordination."""
 
-from litfoundry.jobs.queue import JobQueue, JobContext, JobCancelled, Job, WriteUnit
+from litfoundry.jobs.queue import Job, JobCancelled, JobContext, JobQueue, WriteUnit
 from litfoundry.jobs.types import (
-    JobResult, JobProgress, JobStatus, WriteScope,
-    RetryableError, NonRetryableError
+    JobProgress,
+    JobResult,
+    JobStatus,
+    NonRetryableError,
+    RetryableError,
+    WriteScope,
 )
 
 __all__ = [

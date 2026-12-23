@@ -32,10 +32,10 @@ class RedactionFilter(logging.Filter):
         (r'"authorization"\s*:\s*"Bearer\s+[^\s"]*"', '"authorization": "Bearer ***"'),
         (r'"authorization"\s*:\s*"Basic\s+[^\s"]*"', '"authorization": "Basic ***"'),
         # Common field names with values
-        (r'password\s*=\s*[^\s,;}\]]*', 'password=***'),
-        (r'token\s*=\s*[^\s,;}\]]*', 'token=***'),
-        (r'key\s*=\s*[^\s,;}\]]*', 'key=***'),
-        (r'secret\s*=\s*[^\s,;}\]]*', 'secret=***'),
+        (r"password\s*=\s*[^\s,;}\]]*", "password=***"),
+        (r"token\s*=\s*[^\s,;}\]]*", "token=***"),
+        (r"key\s*=\s*[^\s,;}\]]*", "key=***"),
+        (r"secret\s*=\s*[^\s,;}\]]*", "secret=***"),
         # Catch quoted passwords in exception messages (e.g., 'password is "SECRET"')
         (r'(?i)password\s+is\s+"([^"]*)"', r'password is "***"'),
     ]
@@ -58,9 +58,7 @@ class RedactionFilter(logging.Filter):
         # exc_text is the formatted exception string (including traceback)
         if record.exc_text:
             for pattern, replacement in self.REDACTION_PATTERNS:
-                record.exc_text = re.sub(
-                    pattern, replacement, record.exc_text, flags=re.IGNORECASE
-                )
+                record.exc_text = re.sub(pattern, replacement, record.exc_text, flags=re.IGNORECASE)
 
         return True
 
@@ -70,9 +68,10 @@ class JSONFormatter(Formatter):
 
     def __init__(self, process_name: str = "litfoundry"):
         """Initialize the JSON formatter.
-        
+
         Args:
             process_name: Name of the process (e.g., 'litfoundry-server', 'litfoundry-worker')
+
         """
         super().__init__()
         self.process_name = process_name
@@ -106,17 +105,17 @@ class JSONFormatter(Formatter):
 
         if hasattr(record, "job_id") and record.job_id:
             log_obj["job_id"] = record.job_id
-        
+
         if hasattr(record, "project_id") and record.project_id:
             log_obj["project_id"] = record.project_id
-        
+
         if hasattr(record, "user_id") and record.user_id:
             log_obj["user_id"] = record.user_id
-        
+
         # Add exception info if present
         if record.exc_info:
             log_obj["exception"] = self.formatException(record.exc_info)
-        
+
         return json.dumps(log_obj)
 
 
@@ -128,24 +127,25 @@ def setup_logging(
     backup_count: int = 10,  # 10 files
 ) -> None:
     """Set up structured JSON logging for LitFoundry.
-    
+
     Args:
         data_root: Path to the data root directory
         process_name: Name of the process (server, worker, etc.)
         level: Logging level (default: INFO)
         max_bytes: Maximum size of a log file before rotation
         backup_count: Number of backup files to keep
+
     """
     logs_dir = data_root / "logs"
     logs_dir.mkdir(exist_ok=True)
-    
+
     # Create the root logger
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
-    
+
     # Remove existing handlers to avoid duplicates
     root_logger.handlers.clear()
-    
+
     # Create rotating file handler
     log_file = logs_dir / "litfoundry.log"
     file_handler = RotatingFileHandler(
@@ -154,30 +154,31 @@ def setup_logging(
         backupCount=backup_count,
     )
     file_handler.setLevel(level)
-    
+
     # Create formatter and filter
     formatter = JSONFormatter(process_name=process_name)
     redaction_filter = RedactionFilter()
-    
+
     # Attach formatter and filter
     file_handler.setFormatter(formatter)
     file_handler.addFilter(redaction_filter)
-    
+
     # Add handler to root logger
     root_logger.addHandler(file_handler)
 
 
 def get_structured_logger(name: str) -> logging.LoggerAdapter:
     """Get a structured logger with context support.
-    
+
     Returns a LoggerAdapter that supports adding structured fields
     like request_id, job_id, etc.
-    
+
     Args:
         name: Logger name (typically __name__)
-        
+
     Returns:
         A LoggerAdapter for structured logging
+
     """
     base_logger = logging.getLogger(name)
     return logging.LoggerAdapter(base_logger, {})

@@ -3,13 +3,11 @@
 import uuid
 from datetime import datetime
 
-import pytest
-
 from litfoundry.api.serialization import (
-    serialize_uuid,
-    serialize_datetime,
-    parse_datetime,
     LitFoundryJSONEncoder,
+    parse_datetime,
+    serialize_datetime,
+    serialize_uuid,
 )
 
 
@@ -45,8 +43,6 @@ def test_parse_datetime_iso():
 
 def test_json_encoder_uuid(app):
     """Test JSON encoder with UUID."""
-    import json
-    
     encoder = LitFoundryJSONEncoder()
     u = uuid.UUID("12345678-1234-5678-1234-567812345678")
     result = encoder.encode({"id": u})
@@ -55,8 +51,6 @@ def test_json_encoder_uuid(app):
 
 def test_json_encoder_datetime(app):
     """Test JSON encoder with datetime."""
-    import json
-    
     encoder = LitFoundryJSONEncoder()
     dt = datetime(2024, 1, 15, 10, 30, 45)
     result = encoder.encode({"created": dt})
@@ -72,11 +66,11 @@ def test_payload_too_large_handler_invoked(app):
 def test_uuid_in_response(client):
     """Test that UUIDs are serialized in responses."""
     test_uuid = str(uuid.uuid4())
-    
+
     @client.application.route("/test-uuid")
     def test_uuid_endpoint():
         return {"id": uuid.UUID(test_uuid)}
-    
+
     response = client.get("/test-uuid")
     data = response.get_json()
     assert data["id"] == test_uuid
@@ -85,15 +79,16 @@ def test_uuid_in_response(client):
 def test_datetime_in_response(client):
     """Test that datetimes are serialized with Z suffix."""
     import json as stdlib_json
+
     from litfoundry.api.serialization import LitFoundryJSONEncoder
-    
+
     @client.application.route("/test-datetime")
     def test_datetime_endpoint():
         dt = datetime(2024, 1, 15, 10, 30, 45)
         # Use the custom encoder directly
         data = {"created": dt}
         return stdlib_json.loads(stdlib_json.dumps(data, cls=LitFoundryJSONEncoder))
-    
+
     response = client.get("/test-datetime")
     data = response.get_json()
     # Should end with Z
@@ -103,7 +98,7 @@ def test_datetime_in_response(client):
 def test_unknown_api_path_returns_json_404(client):
     """Test that unknown /api/v1 paths return JSON 404."""
     response = client.get("/api/v1/nonexistent")
-    
+
     assert response.status_code == 404
     data = response.get_json()
     assert data["code"] == "NOT_FOUND"

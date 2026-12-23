@@ -1,14 +1,13 @@
 """Tests for trusted proxy and host allowlist middleware."""
 
 import pytest
-from flask import Flask
 
 
 @pytest.fixture
 def app_with_allowlist():
     """Create a Flask app with host allowlist configured."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_ALLOWED_HOSTS": "localhost,127.0.0.1,litfoundry.example.internal",
         "TESTING": True,
@@ -21,7 +20,7 @@ def app_with_allowlist():
 def app_with_trusted_proxies():
     """Create a Flask app with trusted proxies configured."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_TRUSTED_PROXIES": "10.0.0.1,10.0.0.2",
         "LITFOUNDRY_ALLOWED_HOSTS": "localhost,127.0.0.1,litfoundry.example.internal",
@@ -35,7 +34,7 @@ def app_with_trusted_proxies():
 def app_no_allowlist():
     """Create a Flask app without host allowlist (all hosts allowed)."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_ALLOWED_HOSTS": "",
         "TESTING": True,
@@ -48,7 +47,7 @@ def app_no_allowlist():
 def app_with_cors():
     """Create a Flask app with CORS origins configured."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_ALLOWED_HOSTS": "localhost,127.0.0.1",
         "LITFOUNDRY_CORS_ORIGINS": "http://localhost:3000,http://localhost:8080",
@@ -62,7 +61,7 @@ def app_with_cors():
 def app_without_cors():
     """Create a Flask app without CORS enabled."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_ALLOWED_HOSTS": "localhost,127.0.0.1",
         "LITFOUNDRY_CORS_ORIGINS": "",
@@ -98,7 +97,7 @@ class TestHostAllowlist:
         client = app_with_allowlist.test_client()
         response = client.get("/api/v1/health/live", headers={"Host": "localhost:5080"})
         assert response.status_code == 200
-        
+
         # Now try with spoofed host
         response = client.get("/api/v1/health/live", headers={"Host": "attacker.com"})
         assert response.status_code == 400
@@ -106,11 +105,11 @@ class TestHostAllowlist:
     def test_empty_allowlist_allows_all(self, app_no_allowlist):
         """Test that an empty allowlist allows all hosts."""
         client = app_no_allowlist.test_client()
-        
+
         # Any host should be allowed
         response = client.get("/api/v1/health/live", headers={"Host": "any.example.com"})
         assert response.status_code == 200
-        
+
         response = client.get("/api/v1/health/live", headers={"Host": "localhost"})
         assert response.status_code == 200
 
@@ -177,7 +176,7 @@ class TestCORSConfiguration:
                 "Origin": "http://localhost:3000",
                 "Host": "localhost",
                 "Access-Control-Request-Method": "GET",
-            }
+            },
         )
         # Flask-CORS should return 200 with CORS headers
         assert response.status_code == 200
@@ -193,11 +192,13 @@ class TestCORSConfiguration:
                 "Origin": "http://evil.example.com",
                 "Host": "localhost",
                 "Access-Control-Request-Method": "GET",
-            }
+            },
         )
         # Flask-CORS should not include CORS headers for disallowed origin
-        assert "Access-Control-Allow-Origin" not in response.headers or \
-               response.headers.get("Access-Control-Allow-Origin") != "http://evil.example.com"
+        assert (
+            "Access-Control-Allow-Origin" not in response.headers
+            or response.headers.get("Access-Control-Allow-Origin") != "http://evil.example.com"
+        )
 
     def test_cors_no_preflight_without_config(self, app_without_cors):
         """Test that CORS is not enabled when not configured."""
@@ -208,7 +209,7 @@ class TestCORSConfiguration:
                 "Origin": "http://localhost:3000",
                 "Host": "localhost",
                 "Access-Control-Request-Method": "GET",
-            }
+            },
         )
         # Without CORS config, there should be no CORS headers
         # (or a 405 if OPTIONS is not allowed on that endpoint)
@@ -224,7 +225,7 @@ class TestCORSConfiguration:
             headers={
                 "Origin": "http://localhost:3000",
                 "Host": "localhost",
-            }
+            },
         )
         assert response.status_code == 200
         assert "Access-Control-Allow-Origin" in response.headers
@@ -238,7 +239,7 @@ class TestCORSConfiguration:
             headers={
                 "Origin": "http://localhost:3000",
                 "Host": "localhost",
-            }
+            },
         )
         assert response.status_code == 200
         if "Access-Control-Allow-Credentials" in response.headers:
@@ -272,11 +273,11 @@ class TestMiddlewareIntegration:
     def test_request_with_port_in_host_header(self, app_with_allowlist):
         """Test that Host header with port is properly parsed."""
         client = app_with_allowlist.test_client()
-        
+
         # Request with port in Host header
         response = client.get("/api/v1/health/live", headers={"Host": "localhost:5080"})
         assert response.status_code == 200
-        
+
         # Request with different port but same hostname should still work
         response = client.get("/api/v1/health/live", headers={"Host": "localhost:8080"})
         assert response.status_code == 200
@@ -284,7 +285,7 @@ class TestMiddlewareIntegration:
     def test_multiple_allowed_hosts(self, app_with_allowlist):
         """Test that multiple allowed hosts all work."""
         client = app_with_allowlist.test_client()
-        
+
         allowed_hosts = ["localhost", "127.0.0.1", "litfoundry.example.internal"]
         for host in allowed_hosts:
             response = client.get("/api/v1/health/live", headers={"Host": host})
@@ -293,7 +294,7 @@ class TestMiddlewareIntegration:
     def test_disallowed_hosts_all_rejected(self, app_with_allowlist):
         """Test that disallowed hosts are all rejected."""
         client = app_with_allowlist.test_client()
-        
+
         disallowed_hosts = ["evil.com", "attacker.org", "192.168.1.1", "10.0.0.1"]
         for host in disallowed_hosts:
             response = client.get("/api/v1/health/live", headers={"Host": host})
@@ -302,24 +303,23 @@ class TestMiddlewareIntegration:
     def test_cors_with_host_allowlist(self, app_with_cors):
         """Test that CORS and host allowlist work together."""
         client = app_with_cors.test_client()
-        
+
         # Allowed host and allowed origin
         response = client.get(
             "/api/v1/health/live",
             headers={
                 "Host": "localhost:5080",
                 "Origin": "http://localhost:3000",
-            }
+            },
         )
         assert response.status_code == 200
-        
+
         # Disallowed host should fail even with allowed origin
         response = client.get(
             "/api/v1/health/live",
             headers={
                 "Host": "evil.example.com",
                 "Origin": "http://localhost:3000",
-            }
+            },
         )
         assert response.status_code == 400
-

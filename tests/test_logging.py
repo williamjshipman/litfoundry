@@ -2,8 +2,6 @@
 
 import json
 import logging
-import tempfile
-from pathlib import Path
 
 import pytest
 
@@ -30,9 +28,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "mysecretpass" not in record.getMessage()
         assert "***" in record.getMessage()
 
@@ -48,9 +46,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "abc123xyz" not in record.getMessage()
         assert "***" in record.getMessage()
 
@@ -66,9 +64,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "sk-12345" not in record.getMessage()
         assert "***" in record.getMessage()
 
@@ -84,9 +82,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "refresh123" not in record.getMessage()
         assert "***" in record.getMessage()
 
@@ -102,9 +100,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "csrf_value_123" not in record.getMessage()
         assert "***" in record.getMessage()
 
@@ -120,9 +118,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "eyJhbGciOiJIUzI1NiJ9" not in record.getMessage()
         assert "Bearer ***" in record.getMessage()
 
@@ -138,10 +136,10 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
         msg = record.getMessage()
-        
+
         assert "pass123" not in msg
         assert "key456" not in msg
         assert msg.count("***") >= 2
@@ -158,9 +156,9 @@ class TestRedactionFilter:
             args=(),
             exc_info=None,
         )
-        
+
         filt.filter(record)
-        
+
         assert "12345" in record.getMessage()
         assert "Login successful" in record.getMessage()
 
@@ -231,9 +229,9 @@ class TestJSONFormatter:
             args=(),
             exc_info=None,
         )
-        
+
         result = formatter.format(record)
-        
+
         # Should parse as valid JSON
         parsed = json.loads(result)
         assert isinstance(parsed, dict)
@@ -250,7 +248,7 @@ class TestJSONFormatter:
             args=(),
             exc_info=None,
         )
-        
+
         result = formatter.format(record)
         parsed = json.loads(result)
 
@@ -277,10 +275,10 @@ class TestJSONFormatter:
             exc_info=None,
         )
         record.request_id = "req-123"
-        
+
         result = formatter.format(record)
         parsed = json.loads(result)
-        
+
         assert parsed["request_id"] == "req-123"
 
     def test_json_formatter_includes_job_id_when_present(self):
@@ -296,22 +294,23 @@ class TestJSONFormatter:
             exc_info=None,
         )
         record.job_id = "job-456"
-        
+
         result = formatter.format(record)
         parsed = json.loads(result)
-        
+
         assert parsed["job_id"] == "job-456"
 
     def test_json_formatter_includes_exception_info(self):
         """JSON formatter should include exception info when present."""
         formatter = JSONFormatter()
-        
+
         try:
             raise ValueError("Test error")
         except ValueError:
             import sys
+
             exc_info = sys.exc_info()
-        
+
         record = logging.LogRecord(
             name="test",
             level=logging.ERROR,
@@ -321,10 +320,10 @@ class TestJSONFormatter:
             args=(),
             exc_info=exc_info,
         )
-        
+
         result = formatter.format(record)
         parsed = json.loads(result)
-        
+
         assert "exception" in parsed
         assert "ValueError" in parsed["exception"]
         assert "Test error" in parsed["exception"]
@@ -341,10 +340,10 @@ class TestJSONFormatter:
             args=(),
             exc_info=None,
         )
-        
+
         result = formatter.format(record)
         parsed = json.loads(result)
-        
+
         assert "request_id" not in parsed
         assert "job_id" not in parsed
         assert "exception" not in parsed
@@ -366,31 +365,31 @@ class TestLoggingSetup:
     def test_setup_logging_creates_logs_directory(self, tmp_path):
         """setup_logging should create logs directory if it doesn't exist."""
         logs_dir = tmp_path / "logs"
-        
+
         assert not logs_dir.exists()
-        
+
         setup_logging(tmp_path)
-        
+
         assert logs_dir.exists()
         assert logs_dir.is_dir()
 
     def test_setup_logging_creates_log_file(self, tmp_path):
         """setup_logging should create a log file."""
         setup_logging(tmp_path)
-        
+
         log_file = tmp_path / "logs" / "litfoundry.log"
         assert log_file.exists()
 
     def test_setup_logging_writes_json_logs(self, tmp_path):
         """setup_logging should write JSON-formatted logs."""
         setup_logging(tmp_path, level=logging.INFO)
-        
+
         logger = logging.getLogger("test.module")
         logger.info("Test log message")
-        
+
         log_file = tmp_path / "logs" / "litfoundry.log"
         content = log_file.read_text()
-        
+
         # Should be valid JSON
         parsed = json.loads(content)
         assert parsed["message"] == "Test log message"
@@ -399,13 +398,13 @@ class TestLoggingSetup:
     def test_setup_logging_redacts_secrets_in_output(self, tmp_path):
         """setup_logging should redact secrets from log output."""
         setup_logging(tmp_path, level=logging.INFO)
-        
+
         logger = logging.getLogger("test")
         logger.info('{"password": "mysecret123"}')
-        
+
         log_file = tmp_path / "logs" / "litfoundry.log"
         content = log_file.read_text()
-        
+
         assert "mysecret123" not in content
         assert "***" in content
 
@@ -413,33 +412,31 @@ class TestLoggingSetup:
         """setup_logging should rotate logs when size limit is reached."""
         # Set small file size to force rotation
         setup_logging(tmp_path, max_bytes=100, backup_count=2)
-        
+
         logger = logging.getLogger("test")
-        
+
         # Write multiple messages to trigger rotation
         for i in range(10):
             logger.info(f"Message {i}: " + "x" * 50)
-        
+
         logs_dir = tmp_path / "logs"
         log_files = list(logs_dir.glob("litfoundry.log*"))
-        
+
         # Should have at least the main log and some backups
         assert len(log_files) >= 2
 
     def test_setup_logging_respects_process_name(self, tmp_path):
         """setup_logging should use the provided process name."""
         setup_logging(tmp_path, process_name="litfoundry-worker")
-        
+
         logger = logging.getLogger("test")
         logger.info("Test message")
-        
+
         log_file = tmp_path / "logs" / "litfoundry.log"
         content = log_file.read_text()
-        
+
         parsed = json.loads(content)
         assert parsed["process"] == "litfoundry-worker"
-
-
 
 
 class TestStructuredLogger:
@@ -458,17 +455,16 @@ class TestStructuredLogger:
     def test_get_structured_logger_returns_adapter(self):
         """get_structured_logger should return a LoggerAdapter."""
         logger = get_structured_logger("test")
-        
+
         assert isinstance(logger, logging.LoggerAdapter)
 
     def test_structured_logger_can_log(self, tmp_path):
         """Structured logger should be able to log messages."""
         setup_logging(tmp_path)
-        
+
         logger = get_structured_logger("test.module")
-        
+
         # Should not raise
         logger.info("Test message")
         logger.warning("Warning message")
         logger.error("Error message")
-

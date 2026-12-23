@@ -91,7 +91,7 @@ def check_path_safety(root: Path) -> None:
     """
     # Resolve symlinks to detect escape attempts
     try:
-        real_root = root.resolve()
+        _real_root = root.resolve()
     except (OSError, RuntimeError) as e:
         raise ValueError(f"Cannot resolve path {root}: {e}") from e
 
@@ -107,7 +107,7 @@ def check_network_filesystem(root: Path) -> None:
     """Check that the path is not on a network filesystem.
 
     Rejects:
-    - UNC paths (Windows: \\\\server\\share)
+    - Windows UNC paths (server and share)
     - Network mounts (Windows DRIVE_REMOTE, Linux nfs/cifs/smb3/sshfs, macOS smbfs/nfs/afpfs)
 
     Args:
@@ -143,58 +143,61 @@ def check_network_filesystem(root: Path) -> None:
         # macOS: use statfs() to check filesystem type
         try:
             import os
+
             # Get the stat information
-            stat_info = os.statvfs(str(root))
-            
+            _stat_info = os.statvfs(str(root))
+
             # fstype is extracted from f_fstypename via syscall
             # Use os.statvfs which returns a statvfs_result
             # Unfortunately, statvfs doesn't directly expose fstype on all systems
             # Fall back to mount point detection via /etc/mtab (modern macOS)
             # or check f_blocks/f_type patterns
-            
+
             # On macOS, use statfs syscall for filesystem type
             try:
-                from ctypes import c_char_p, c_ulonglong, CDLL, Structure, POINTER, byref
-                
+                from ctypes import CDLL, POINTER, Structure, c_char_p, c_ulonglong
+
                 libc = CDLL(None)
-                
+
                 class StatFS(Structure):
                     pass
-                
+
                 # macOS statfs structure (f_fstypename is at offset in the struct)
                 # Use native statfs syscall
                 statfs_func = libc.statfs
                 statfs_func.argtypes = [c_char_p, POINTER(StatFS)]
                 statfs_func.restype = c_ulonglong
-                
+
                 # This approach is complex; instead, check mount entries
                 # macOS modern systems use mount(8) output or /etc/mnttab
                 import subprocess
-                result = subprocess.run(
-                    ["mount"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                
-                for line in result.stdout.split('\n'):
+
+                result = subprocess.run(["mount"], capture_output=True, text=True, timeout=5)
+
+                for line in result.stdout.split("\n"):
                     # mount output format: device on mount_point (fstype, options)
-                    if f" on " in line:
+                    if " on " in line:
                         parts = line.split(" on ")
                         if len(parts) == 2:
                             mount_path_and_type = parts[1]
                             if " (" in mount_path_and_type:
                                 mount_path = mount_path_and_type.split(" (")[0]
                                 fstype_and_opts = mount_path_and_type.split("(")[1].rstrip(")")
-                                fstype = fstype_and_opts.split(",")[0] if "," in fstype_and_opts else fstype_and_opts
-                                
+                                fstype = (
+                                    fstype_and_opts.split(",")[0]
+                                    if "," in fstype_and_opts
+                                    else fstype_and_opts
+                                )
+
                                 if str(root).startswith(mount_path):
                                     if fstype in ["smbfs", "nfs", "afpfs"]:
-                                        raise ValueError(f"Mounted on network filesystem {fstype}: {root}")
+                                        raise ValueError(
+                                            f"Mounted on network filesystem {fstype}: {root}"
+                                        )
             except (ImportError, AttributeError, OSError, subprocess.TimeoutExpired):
                 # Fallback: if ctypes/subprocess not available, try simple mount check
                 pass
-                
+
         except (OSError, FileNotFoundError):
             # File doesn't exist or mount command failed, that's fine
             pass
@@ -205,7 +208,8 @@ def check_network_filesystem(root: Path) -> None:
             with open("/proc/self/mountinfo") as f:
                 for line in f:
                     parts = line.split()
-                    # Format: ID Parent Major:Minor Root MountPoint Options [-] FsType Source FsOptions
+                    # Format: ID Parent Major:Minor Root MountPoint Options [-] FsType Source
+                    # FsOptions
                     # The separator '-' marks the boundary between variable-length fields
                     # Mount point is always at index 4, find separator to locate filesystem type
                     if len(parts) >= 9 and "-" in parts:
@@ -215,7 +219,9 @@ def check_network_filesystem(root: Path) -> None:
                             fstype = parts[sep_idx + 1]
                             if root_str.startswith(mount_point):
                                 if fstype in ["nfs", "cifs", "smb3", "fuse.sshfs"]:
-                                    raise ValueError(f"Mounted on network filesystem {fstype}: {root}")
+                                    raise ValueError(
+                                        f"Mounted on network filesystem {fstype}: {root}"
+                                    )
         except (OSError, FileNotFoundError):
             # File might not exist on all Linux systems
             pass
@@ -336,7 +342,7 @@ def _apply_windows_dacl_recursive(path: Path, sids_to_add: list, sid_names: list
         except AttributeError:
             # Fallback: some pywin32 versions don't have SetSecurityDescriptorControl
             logger.debug(
-                "SetSecurityDescriptorControl not available; " "skipping DACL protection flag"
+                "SetSecurityDescriptorControl not available; skipping DACL protection flag"
             )
 
         win32security.SetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION, sd)

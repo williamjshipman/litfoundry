@@ -1,7 +1,5 @@
 """Quick test to verify JWT persistence in admin_user_local fixture."""
 
-import pytest
-
 
 class TestJWTPersistence:
     """Test that JWT tokens are persisted correctly."""

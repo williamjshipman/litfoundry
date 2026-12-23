@@ -1,8 +1,5 @@
 """Tests for offline operation and network resilience."""
 
-import pytest
-from pathlib import Path
-
 from litfoundry.app import create_app
 from litfoundry.initialization import initialize_data_root
 
@@ -15,7 +12,7 @@ class TestOfflineOperation:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Should be able to access basic endpoints without network
         response = client.get("/api/v1/health/live")
         assert response.status_code == 200
@@ -27,7 +24,7 @@ class TestOfflineOperation:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Readiness check should work without network
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
@@ -37,7 +34,7 @@ class TestOfflineOperation:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Should be able to query logs without network
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
@@ -47,7 +44,7 @@ class TestOfflineOperation:
     def test_offline_no_external_dependencies_on_startup(self, tmp_path):
         """App creation should not require external network dependencies."""
         initialize_data_root(tmp_path)
-        
+
         # Creating the app should not require network access
         try:
             app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
@@ -63,11 +60,11 @@ class TestOfflineOperation:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Health blueprint
         response = client.get("/api/v1/health/live")
         assert response.status_code == 200
-        
+
         # Admin blueprint
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
@@ -77,12 +74,12 @@ class TestOfflineOperation:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Readiness check verifies catalogue connectivity
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
         data = response.get_json()
-        
+
         # Check should be OK
         if "checks" in data and isinstance(data["checks"], dict):
             catalogue_check = data.get("checks", {}).get("catalogue", {})
@@ -103,10 +100,10 @@ class TestOfflineOperation:
     def test_offline_initialization_idempotent_no_network(self, tmp_path):
         """Repeated initialization should work offline."""
         initialize_data_root(tmp_path)
-        
+
         # Second init should also work without network
         initialize_data_root(tmp_path)
-        
+
         assert (tmp_path / ".initialized").exists()
         assert (tmp_path / "catalog.sqlite").exists()
 
@@ -114,7 +111,7 @@ class TestOfflineOperation:
         """App should not make implicit outbound API calls on startup."""
         # Create app - this should not make network calls
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        
+
         # If we reach here without hanging/timeout, the app doesn't make
         # implicit network calls on startup
         assert app is not None
@@ -124,7 +121,7 @@ class TestOfflineOperation:
         # Passing config to create_app should work offline
         config = {"LITFOUNDRY_DATA_ROOT": str(tmp_path)}
         app = create_app(config=config)
-        
+
         # Should have the config value set
         assert app.config.get("LITFOUNDRY_DATA_ROOT") == str(tmp_path)
 
@@ -135,10 +132,10 @@ class TestOfflineOperation:
             "LITFOUNDRY_ALLOWED_HOSTS": "localhost,127.0.0.1",
             "LITFOUNDRY_TRUSTED_PROXIES": "",
         }
-        
+
         app = create_app(config=config)
         client = app.test_client()
-        
+
         # Basic request should work - middleware should be loaded
         response = client.get("/api/v1/health/live")
         assert response.status_code == 200
@@ -152,11 +149,11 @@ class TestNetworkResilience:
         initialize_data_root(tmp_path)
         # App should initialize successfully even if network services are unavailable
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        
+
         # Verify that initialization actually happened - not just that app is not None
         assert app is not None
         assert app.config.get("LITFOUNDRY_DATA_ROOT") == str(tmp_path)
-        
+
         # Verify the app can respond to requests
         client = app.test_client()
         response = client.get("/api/v1/health/live")
@@ -167,12 +164,12 @@ class TestNetworkResilience:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Liveness check should always work offline
         response = client.get("/api/v1/health/live")
         assert response.status_code == 200
         assert response.get_json()["status"] == "alive"
-        
+
         # Readiness check should work offline (catalogue already initialized)
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
@@ -184,7 +181,7 @@ class TestNetworkResilience:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # Logs endpoint should work completely offline
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
@@ -198,7 +195,7 @@ class TestNetworkResilience:
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
-        
+
         # The health and logs endpoints should work regardless of network
         response = client.get("/api/v1/health/live")
         assert response.status_code == 200

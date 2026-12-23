@@ -60,7 +60,7 @@ class Config:
             if system_root.exists():
                 # Use system-wide if it exists
                 return system_root
-            
+
             # Check if running as root (system-wide installation)
             try:
                 if os.geteuid() == 0:
@@ -68,7 +68,7 @@ class Config:
             except AttributeError:
                 # os.geteuid not available (shouldn't happen on macOS, but be safe)
                 pass
-            
+
             # Fall back to user-scoped for non-root development
             return Path.home() / "Library" / "Application Support" / "LitFoundry"
         else:

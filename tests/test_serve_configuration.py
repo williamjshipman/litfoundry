@@ -9,13 +9,9 @@ Verifies that serve command properly configures the Flask app with:
 - CORS settings configured
 """
 
-import os
 import tempfile
 from pathlib import Path
 from unittest import mock
-
-import pytest
-from flask.testing import FlaskClient
 
 from litfoundry.app import create_app
 from litfoundry.config import Config
@@ -86,10 +82,7 @@ class TestServeConfiguration:
 
             with app.test_client() as client:
                 # Request with unknown Host header
-                response = client.get(
-                    "/api/v1/health/live",
-                    headers={"Host": "evil.example.com"}
-                )
+                response = client.get("/api/v1/health/live", headers={"Host": "evil.example.com"})
                 # Should be rejected
                 assert response.status_code == 400
 
@@ -108,10 +101,7 @@ class TestServeConfiguration:
 
             with app.test_client() as client:
                 # Request with allowlisted Host header
-                response = client.get(
-                    "/api/v1/health/live",
-                    headers={"Host": "myhost.internal"}
-                )
+                response = client.get("/api/v1/health/live", headers={"Host": "myhost.internal"})
                 # Should be allowed
                 assert response.status_code == 200
                 assert response.json["status"] == "alive"
@@ -133,8 +123,7 @@ class TestServeConfiguration:
             # Verify by making a preflight request from an allowlisted origin
             with app.test_client() as client:
                 response = client.options(
-                    "/api/v1/health/live",
-                    headers={"Origin": "https://frontend.example.com"}
+                    "/api/v1/health/live", headers={"Origin": "https://frontend.example.com"}
                 )
                 # Preflight should succeed (no CORS error for allowlisted origin)
                 assert response.status_code == 200
@@ -155,19 +144,21 @@ class TestServeConfiguration:
             # Proxy handling should be configured
             # Verify that ProxyFix is applied
             assert any(
-                hasattr(mw, 'app') and hasattr(mw, 'x_for')
-                for mw in app.wsgi_app.__dict__.values()
-            ) or hasattr(app.wsgi_app, 'app')
+                hasattr(mw, "app") and hasattr(mw, "x_for") for mw in app.wsgi_app.__dict__.values()
+            ) or hasattr(app.wsgi_app, "app")
 
     def test_env_config_loads_from_environment(self):
         """Verify Config.load_from_env() reads LITFOUNDRY_* variables."""
-        with mock.patch.dict("os.environ", {
-            "LITFOUNDRY_RUN_MODE": "workstation",
-            "LITFOUNDRY_PORT": "9000",
-            "LITFOUNDRY_ALLOWED_HOSTS": "testhost",
-        }):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "LITFOUNDRY_RUN_MODE": "workstation",
+                "LITFOUNDRY_PORT": "9000",
+                "LITFOUNDRY_ALLOWED_HOSTS": "testhost",
+            },
+        ):
             config = Config.load_from_env()
-            
+
             assert config.LITFOUNDRY_RUN_MODE == "workstation"
             assert config.LITFOUNDRY_PORT == 9000
             assert config.LITFOUNDRY_ALLOWED_HOSTS == "testhost"
@@ -192,7 +183,7 @@ class TestServeConfiguration:
 
     def test_serve_startup_path_regression(self):
         """Regression test: Verify start_server() actually passes config to create_app().
-        
+
         This test exercises the actual serve startup path (with Waitress mocked) to ensure
         the fix is working. Without the fix, create_app() receives no config, causing
         readiness check failures and security issues. This test verifies the fix by:
@@ -207,32 +198,38 @@ class TestServeConfiguration:
             # Mock Waitress serve (imported inside start_server function)
             with mock.patch("waitress.serve") as mock_waitress:
                 from litfoundry.server import start_server
-                
+
                 # Call start_server with explicit mode
                 start_server(root, port=5080, mode="workstation")
-                
+
                 # Verify Waitress was called (server attempted to start)
-                assert mock_waitress.called, "Waitress serve() not called; startup path not exercised"
-                
+                assert mock_waitress.called, (
+                    "Waitress serve() not called; startup path not exercised"
+                )
+
                 # Get the Flask app that was passed to Waitress
                 call_args = mock_waitress.call_args
                 app = call_args[0][0]
-                
+
                 # Verify the app has the correct configuration
-                assert app.config.get("LITFOUNDRY_DATA_ROOT") == str(root), \
+                assert app.config.get("LITFOUNDRY_DATA_ROOT") == str(root), (
                     "Data root not passed to Flask app config"
-                assert app.config.get("LITFOUNDRY_RUN_MODE") == "workstation", \
+                )
+                assert app.config.get("LITFOUNDRY_RUN_MODE") == "workstation", (
                     "Mode not passed to Flask app config"
-                
+                )
+
                 # Verify readiness check would work (app is properly configured)
                 with app.test_client() as client:
                     response = client.get("/api/v1/health/ready")
-                    assert response.status_code == 200, \
+                    assert response.status_code == 200, (
                         f"Readiness check failed; fix not working. Got {response.status_code}"
+                    )
                     assert response.json["status"] == "ready"
-                
+
                 # Clean up logging handlers to release file locks
                 import logging
+
                 for handler in logging.root.handlers[:]:
                     logging.root.removeHandler(handler)
                     handler.close()

@@ -12,14 +12,13 @@ class WriteOnlySecret:
     - Allow partial updates: omitting the field keeps the stored value
     """
 
-    def __init__(
-        self, is_configured: bool = False, actual_value: Optional[bytes] = None
-    ) -> None:
+    def __init__(self, is_configured: bool = False, actual_value: Optional[bytes] = None) -> None:
         """Initialize a write-only secret field.
 
         Args:
             is_configured: Whether a secret value is currently stored
             actual_value: The actual secret bytes (kept in memory, never serialized)
+
         """
         self.is_configured = is_configured
         self.actual_value = actual_value
@@ -44,6 +43,7 @@ class WriteOnlySecret:
 
         Returns:
             Dictionary with 'configured' key (never includes the actual value)
+
         """
         return {"configured": self.is_configured}
 
@@ -53,7 +53,7 @@ class WriteOnlySecret:
 
 
 def write_only_secret_response(is_configured: bool) -> Dict[str, bool]:
-    """Helper to create a write-only secret field for API responses.
+    """Create a write-only secret field for API responses.
 
     Usage in API endpoint:
         credential = db.query(Credential).get(id)
@@ -68,11 +68,14 @@ def write_only_secret_response(is_configured: bool) -> Dict[str, bool]:
 
     Returns:
         Dictionary with only 'configured' status, never the value
+
     """
     return {"configured": bool(is_configured)}
 
 
-def merge_write_only_fields(stored_data: Dict[str, Any], update_data: Dict[str, Any], secret_fields: list[str]) -> Dict[str, Any]:
+def merge_write_only_fields(
+    stored_data: Dict[str, Any], update_data: Dict[str, Any], secret_fields: list[str]
+) -> Dict[str, Any]:
     """Merge update data with stored data, keeping secrets when omitted.
 
     For fields marked as secret:
@@ -87,6 +90,7 @@ def merge_write_only_fields(stored_data: Dict[str, Any], update_data: Dict[str, 
 
     Returns:
         Merged data with secrets handled appropriately
+
     """
     result = stored_data.copy()
 

@@ -27,24 +27,28 @@ def create_app(config: dict | None = None) -> Flask:
 
     # Configure database session factory if DATA_ROOT is provided
     from pathlib import Path
-    from litfoundry.catalog import create_catalog_engine, Base
-    from sqlalchemy.orm import sessionmaker, scoped_session
-    
+
+    from sqlalchemy.orm import scoped_session, sessionmaker
+
+    from litfoundry.catalog import Base, create_catalog_engine
+
     if "DATA_ROOT" in app.config or "LITFOUNDRY_DATA_ROOT" in app.config:
         data_root = app.config.get("DATA_ROOT") or app.config.get("LITFOUNDRY_DATA_ROOT")
         if isinstance(data_root, str):
             data_root = Path(data_root)
-        
+
         catalog_path = Path(data_root) / "catalog.sqlite"
         engine = create_catalog_engine(catalog_path)
         Base.metadata.create_all(engine)  # Ensure tables exist
-        
-        Session = sessionmaker(bind=engine)
-        app.config["DB_SESSION_FACTORY"] = scoped_session(Session)
+
+        session_factory = sessionmaker(bind=engine)
+        app.config["DB_SESSION_FACTORY"] = scoped_session(session_factory)
         app.config["DATA_ROOT"] = Path(data_root)
 
     # Configure JWT
-    app.config.setdefault("JWT_SECRET_KEY", app.config.get("SECRET_KEY", "dev-key-change-in-production"))
+    app.config.setdefault(
+        "JWT_SECRET_KEY", app.config.get("SECRET_KEY", "dev-key-change-in-production")
+    )
     app.config.setdefault("JWT_TOKEN_LOCATION", ["cookies"])
     app.config.setdefault("JWT_COOKIE_SECURE", True)  # HTTPS only
     app.config.setdefault("JWT_COOKIE_CSRF_PROTECT", True)
@@ -52,7 +56,7 @@ def create_app(config: dict | None = None) -> Flask:
     app.config.setdefault("JWT_COOKIE_HTTPONLY", True)
     app.config.setdefault("JWT_ALGORITHM", "HS256")
     app.config.setdefault("JWT_ACCESS_TOKEN_EXPIRES", 15 * 60)  # 15 minutes
-    
+
     # In testing mode, allow insecure cookies
     if app.config.get("TESTING"):
         app.config["JWT_COOKIE_SECURE"] = False
@@ -62,7 +66,7 @@ def create_app(config: dict | None = None) -> Flask:
 
     # Use custom JSON encoder for UUID and datetime serialization
     from litfoundry.api.serialization import LitFoundryJSONEncoder
-    
+
     app.json_encoder_class = LitFoundryJSONEncoder
 
     # Initialize Flask-Alembic for migrations
@@ -70,16 +74,16 @@ def create_app(config: dict | None = None) -> Flask:
 
     # Setup error handlers (must be before middleware and blueprints)
     from litfoundry.api.errors import setup_error_handlers
-    
+
     setup_error_handlers(app)
 
     # Setup security middleware (before blueprints)
     from litfoundry.api.security import setup_security_middleware
-    
+
     setup_security_middleware(app)
 
     # Register blueprints
-    from litfoundry.api import admin, health, auth, ad_directory, projects, jobs
+    from litfoundry.api import ad_directory, admin, auth, health, jobs, projects
     from litfoundry.api.frontend import setup_frontend_routes
 
     app.register_blueprint(health.bp)
@@ -90,27 +94,27 @@ def create_app(config: dict | None = None) -> Flask:
     app.register_blueprint(projects.bp)
     app.register_blueprint(projects.users_bp)
     app.register_blueprint(jobs.jobs_bp)
-    
+
     # Setup frontend SPA shell routes (must be after all other routes so it matches last)
     setup_frontend_routes(app)
 
     # Setup middleware (proxy handling, host allowlist, and CORS)
     from litfoundry.middleware import setup_middleware
-    
+
     # Parse trusted proxies and allowed hosts from config
     trusted_proxies = app.config.get("LITFOUNDRY_TRUSTED_PROXIES", "")
     if isinstance(trusted_proxies, str):
         trusted_proxies = [ip.strip() for ip in trusted_proxies.split(",") if ip.strip()]
-    
+
     allowed_hosts = app.config.get("LITFOUNDRY_ALLOWED_HOSTS", "")
     if isinstance(allowed_hosts, str):
         allowed_hosts = [host.strip() for host in allowed_hosts.split(",") if host.strip()]
-    
+
     # Parse CORS origins from config
     cors_origins = app.config.get("LITFOUNDRY_CORS_ORIGINS", "")
     if isinstance(cors_origins, str):
         cors_origins = [origin.strip() for origin in cors_origins.split(",") if origin.strip()]
-    
+
     setup_middleware(
         app,
         trusted_proxies=trusted_proxies or None,
@@ -119,4 +123,3 @@ def create_app(config: dict | None = None) -> Flask:
     )
 
     return app
-

@@ -1,11 +1,9 @@
 """Tests for write-only secret field handling."""
 
-import pytest
-
 from litfoundry.write_only_secret import (
     WriteOnlySecret,
-    write_only_secret_response,
     merge_write_only_fields,
+    write_only_secret_response,
 )
 
 
@@ -237,7 +235,7 @@ class TestMergeWriteOnlyFields:
         update_data = {"name": "new"}
         secret_fields = ["api_key"]
 
-        result = merge_write_only_fields(stored_data, update_data, secret_fields)
+        _result = merge_write_only_fields(stored_data, update_data, secret_fields)
 
         # Original should not be modified
         assert stored_data == stored_data_copy
@@ -264,7 +262,7 @@ class TestMergeWriteOnlyFields:
         assert result["server"] == "ldap://ad2.example.com"
         assert result["service_account_password"] == b"encrypted_complex_password"
 
-    def test_merge_openAlex_api_key_rotation(self) -> None:
+    def test_merge_openalex_api_key_rotation(self) -> None:
         """Verify real-world scenario: API key rotation."""
         stored_data = {
             "id": "openAlex",

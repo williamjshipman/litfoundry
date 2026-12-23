@@ -1,31 +1,32 @@
 """Test job types for background jobs."""
 
-from pathlib import Path
 import json
-import tempfile
 
-from litfoundry.jobs import JobContext, JobResult, JobStatus, JobProgress
+from litfoundry.jobs import JobContext, JobProgress, JobResult, JobStatus
 
 
 def create_test_job_handler() -> callable:
-    """Factory function that returns a test job handler.
-    
+    """Create a test job handler.
+
     Returns:
         A handler function
+
     """
+
     def _test_job_handler(ctx: JobContext) -> JobResult:
-        """A simple test job handler for testing.
-        
+        """Handle a test job.
+
         This handler:
         - Reports progress
         - Can be cancelled at checkpoints
         - Can be configured to pass or fail
-        
+
         Args:
             ctx: Job context
-            
+
         Returns:
             Job result
+
         """
         # Parse any job configuration from progress data
         config = {}
@@ -34,16 +35,16 @@ def create_test_job_handler() -> callable:
                 config = json.loads(ctx.job.progress_json)
             except (json.JSONDecodeError, TypeError):
                 pass
-        
+
         should_fail = config.get("should_fail", False)
         failure_mode = config.get("failure_mode", "retryable")  # retryable or non_retryable
         items = config.get("items", 10)
-        
+
         # Simulate processing items
         for i in range(items):
             # Checkpoint between items (checks for cancellation, renews lease, checks barrier)
             ctx.checkpoint()
-            
+
             # Update progress
             progress = JobProgress(
                 message=f"Processing item {i + 1}/{items}",
@@ -51,18 +52,19 @@ def create_test_job_handler() -> callable:
                 current_item=f"item-{i}",
             )
             ctx.progress(progress)
-        
+
         # Check authorization before returning
         if not ctx.authorize("editor"):
             from litfoundry.jobs import NonRetryableError
+
             raise NonRetryableError(
                 "No longer authorized to perform this operation",
                 "FORBIDDEN",
             )
-        
+
         if should_fail:
-            from litfoundry.jobs import RetryableError, NonRetryableError
-            
+            from litfoundry.jobs import NonRetryableError, RetryableError
+
             if failure_mode == "retryable":
                 raise RetryableError("Simulated retryable failure", "TEMPORARY_ERROR")
             else:
@@ -71,7 +73,7 @@ def create_test_job_handler() -> callable:
                     "TEST_ERROR",
                     "SIMULATED_ERROR",
                 )
-        
+
         # Return success
         return JobResult(
             status=JobStatus.COMPLETED,
@@ -80,16 +82,16 @@ def create_test_job_handler() -> callable:
                 percent_complete=100.0,
             ),
         )
-    
+
     return _test_job_handler
 
 
 # Create a default instance (internal use only)
 _internal_test_job_handler = create_test_job_handler()
 
+
 # To use in tests, import create_test_job_handler() directly
 def get_test_job_handler():
     """Get the default test job handler."""
     global _internal_test_job_handler
     return _internal_test_job_handler
-

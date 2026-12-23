@@ -1,13 +1,14 @@
 """Type definitions for background jobs."""
 
-from dataclasses import dataclass, field, asdict
-from typing import Optional, Any, Dict, List
-from enum import Enum
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional
 
 
 class JobStatus(str, Enum):
     """Job status values."""
+
     QUEUED = "queued"
     RUNNING = "running"
     PARTIAL = "partial"
@@ -19,6 +20,7 @@ class JobStatus(str, Enum):
 
 class WriteScope(str, Enum):
     """Write scope for a job."""
+
     APPEND = "append"
     RECORDS = "records"
     PROJECT = "project"
@@ -27,6 +29,7 @@ class WriteScope(str, Enum):
 @dataclass
 class JobProgress:
     """Structured progress data for a job."""
+
     message: str = ""
     percent_complete: Optional[float] = None
     current_item: Optional[str] = None
@@ -42,6 +45,7 @@ class JobProgress:
 @dataclass
 class JobResult:
     """Result of a job execution."""
+
     status: JobStatus
     progress: Optional[JobProgress] = None
     error_code: Optional[str] = None
@@ -63,16 +67,20 @@ class JobResult:
 
 class RetryableError(Exception):
     """Exception indicating the job should be retried."""
-    
+
     def __init__(self, message: str, error_code: str = "RETRYABLE_ERROR"):
+        """Initialize a retryable job error."""
         super().__init__(message)
         self.error_code = error_code
 
 
 class NonRetryableError(Exception):
     """Exception indicating the job should not be retried."""
-    
-    def __init__(self, message: str, error_code: str = "JOB_FAILED", error_cause: Optional[str] = None):
+
+    def __init__(
+        self, message: str, error_code: str = "JOB_FAILED", error_cause: Optional[str] = None
+    ):
+        """Initialize a job failure with its optional cause."""
         super().__init__(message)
         self.error_code = error_code
         self.error_cause = error_cause
@@ -81,6 +89,7 @@ class NonRetryableError(Exception):
 @dataclass
 class Job:
     """A background job."""
+
     id: str
     project_id: Optional[str]
     user_id: str

@@ -1,15 +1,14 @@
 """Tests for admin user management endpoints (Task 5.1)."""
 
-import pytest
 from datetime import datetime, timezone
 from uuid import uuid4
 
 
 def _login_as_admin(client, db_session):
-    """Helper to login as admin and configure client to use JWT token."""
+    """Log in as admin and configure the client to use a JWT token."""
     from litfoundry.auth import get_password_hasher
     from litfoundry.catalog import User
-    
+
     hasher = get_password_hasher()
     admin = User(
         id=str(uuid4()),
@@ -22,18 +21,17 @@ def _login_as_admin(client, db_session):
         active=True,
         session_version=0,
         created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc)
+        updated_at=datetime.now(timezone.utc),
     )
     db_session.add(admin)
     db_session.commit()
-    
+
     # Login
-    response = client.post("/api/v1/auth/login", json={
-        "username": "admin",
-        "password": "AdminPass123"
-    })
+    response = client.post(
+        "/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123"}
+    )
     assert response.status_code == 200, f"Login failed: {response.get_json()}"
-    
+
     # Flask test client should automatically preserve cookies, but if it doesn't work,
     # we can manually set headers. For now, trust that Flask's test_client preserves cookies.
     return client, admin.id
@@ -58,7 +56,7 @@ class TestAdminUserListAndCreate:
         _login_as_admin(client, db_session)
         response = client.post(
             "/api/v1/admin/users",
-            json={"username": "newuser", "password": "SecurePass123", "role": "user"}
+            json={"username": "newuser", "password": "SecurePass123", "role": "user"},
         )
         assert response.status_code == 201
         data = response.get_json()
@@ -70,32 +68,24 @@ class TestAdminUserListAndCreate:
     def test_create_user_missing_username(self, client, db_session):
         """Creating user without username fails."""
         _login_as_admin(client, db_session)
-        response = client.post(
-            "/api/v1/admin/users",
-            json={"password": "SecurePass123"}
-        )
+        response = client.post("/api/v1/admin/users", json={"password": "SecurePass123"})
         assert response.status_code == 400
 
     def test_create_user_missing_password(self, client, db_session):
         """Creating user without password fails."""
         _login_as_admin(client, db_session)
-        response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "newuser"}
-        )
+        response = client.post("/api/v1/admin/users", json={"username": "newuser"})
         assert response.status_code == 400
 
     def test_create_user_duplicate_username_case_insensitive(self, client, db_session):
         """Creating user with duplicate username (case-insensitive) fails."""
         _login_as_admin(client, db_session)
         response1 = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         assert response1.status_code == 201
         response2 = client.post(
-            "/api/v1/admin/users",
-            json={"username": "TestUser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "TestUser", "password": "Pass123456"}
         )
         assert response2.status_code == 409
 
@@ -104,7 +94,7 @@ class TestAdminUserListAndCreate:
         _login_as_admin(client, db_session)
         response = client.post(
             "/api/v1/admin/users",
-            json={"username": "newuser", "password": "SecurePass123", "role": "superuser"}
+            json={"username": "newuser", "password": "SecurePass123", "role": "superuser"},
         )
         assert response.status_code == 400
 
@@ -113,7 +103,7 @@ class TestAdminUserListAndCreate:
         _login_as_admin(client, db_session)
         response = client.post(
             "/api/v1/admin/users",
-            json={"username": "newadmin", "password": "AdminPass123", "role": "admin"}
+            json={"username": "newadmin", "password": "AdminPass123", "role": "admin"},
         )
         assert response.status_code == 201
         data = response.get_json()
@@ -128,15 +118,11 @@ class TestAdminUserUpdate:
         _login_as_admin(client, db_session)
         # Create a user first
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
         # Disable the user
-        response = client.patch(
-            f"/api/v1/admin/users/{user_id}",
-            json={"active": False}
-        )
+        response = client.patch(f"/api/v1/admin/users/{user_id}", json={"active": False})
         assert response.status_code == 200
         data = response.get_json()
         assert data["active"] is False
@@ -145,23 +131,16 @@ class TestAdminUserUpdate:
         """Admin can update user role."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
-        response = client.patch(
-            f"/api/v1/admin/users/{user_id}",
-            json={"role": "admin"}
-        )
+        response = client.patch(f"/api/v1/admin/users/{user_id}", json={"role": "admin"})
         assert response.status_code == 200
 
     def test_cannot_disable_admin_account(self, client, db_session):
         """Cannot disable the admin account."""
         _, admin_id = _login_as_admin(client, db_session)
-        response = client.patch(
-            f"/api/v1/admin/users/{admin_id}",
-            json={"active": False}
-        )
+        response = client.patch(f"/api/v1/admin/users/{admin_id}", json={"active": False})
         assert response.status_code == 403
         data = response.get_json()
         assert "cannot disable" in data.get("message", "").lower()
@@ -169,33 +148,23 @@ class TestAdminUserUpdate:
     def test_cannot_change_admin_role(self, client, db_session):
         """Cannot change the admin account role."""
         _, admin_id = _login_as_admin(client, db_session)
-        response = client.patch(
-            f"/api/v1/admin/users/{admin_id}",
-            json={"role": "user"}
-        )
+        response = client.patch(f"/api/v1/admin/users/{admin_id}", json={"role": "user"})
         assert response.status_code == 403
 
     def test_cannot_change_account_type(self, client, db_session):
         """Cannot change account type through PATCH."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
-        response = client.patch(
-            f"/api/v1/admin/users/{user_id}",
-            json={"account_type": "ldap"}
-        )
+        response = client.patch(f"/api/v1/admin/users/{user_id}", json={"account_type": "ldap"})
         assert response.status_code == 400
 
     def test_update_nonexistent_user(self, client, db_session):
         """Updating nonexistent user fails."""
         _login_as_admin(client, db_session)
-        response = client.patch(
-            f"/api/v1/admin/users/nonexistent-id",
-            json={"active": False}
-        )
+        response = client.patch("/api/v1/admin/users/nonexistent-id", json={"active": False})
         assert response.status_code == 404
 
 
@@ -206,13 +175,11 @@ class TestAdminResetPassword:
         """Admin can reset user password."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
         response = client.post(
-            f"/api/v1/admin/users/{user_id}/reset-password",
-            json={"password": "NewPass123"}
+            f"/api/v1/admin/users/{user_id}/reset-password", json={"password": "NewPass123"}
         )
         assert response.status_code == 200
 
@@ -220,22 +187,17 @@ class TestAdminResetPassword:
         """Reset password without password field fails."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
-        response = client.post(
-            f"/api/v1/admin/users/{user_id}/reset-password",
-            json={}
-        )
+        response = client.post(f"/api/v1/admin/users/{user_id}/reset-password", json={})
         assert response.status_code == 400
 
     def test_reset_password_nonexistent_user(self, client, db_session):
         """Resetting password for nonexistent user fails."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users/nonexistent-id/reset-password",
-            json={"password": "NewPass123"}
+            "/api/v1/admin/users/nonexistent-id/reset-password", json={"password": "NewPass123"}
         )
         assert response.status_code == 404
 
@@ -243,16 +205,14 @@ class TestAdminResetPassword:
         """Resetting password increments user session_version."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_data = response.get_json()
         user_id = user_data["id"]
         old_sv = user_data["session_version"]
-        
+
         response = client.post(
-            f"/api/v1/admin/users/{user_id}/reset-password",
-            json={"password": "NewPass123"}
+            f"/api/v1/admin/users/{user_id}/reset-password", json={"password": "NewPass123"}
         )
         new_data = response.get_json()
         assert new_data["session_version"] > old_sv
@@ -265,21 +225,16 @@ class TestAdminRevokeSessions:
         """Admin can revoke user sessions."""
         _login_as_admin(client, db_session)
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "testuser", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
-        response = client.post(
-            f"/api/v1/admin/users/{user_id}/revoke-sessions"
-        )
+        response = client.post(f"/api/v1/admin/users/{user_id}/revoke-sessions")
         assert response.status_code == 200
 
     def test_revoke_sessions_nonexistent_user(self, client, db_session):
         """Revoking sessions for nonexistent user fails."""
         _login_as_admin(client, db_session)
-        response = client.post(
-            "/api/v1/admin/users/nonexistent-id/revoke-sessions"
-        )
+        response = client.post("/api/v1/admin/users/nonexistent-id/revoke-sessions")
         assert response.status_code == 404
 
 
@@ -334,7 +289,7 @@ class TestAdminEndpointsSecurity:
         # Create a regular user
         from litfoundry.auth import get_password_hasher
         from litfoundry.catalog import User
-        
+
         hasher = get_password_hasher()
         user = User(
             id=str(uuid4()),
@@ -347,22 +302,20 @@ class TestAdminEndpointsSecurity:
             active=True,
             session_version=0,
             created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now(timezone.utc)
+            updated_at=datetime.now(timezone.utc),
         )
         db_session.add(user)
         db_session.commit()
-        
+
         # Login as regular user
-        response = client.post("/api/v1/auth/login", json={
-            "username": "regularuser",
-            "password": "Pass123456"
-        })
+        response = client.post(
+            "/api/v1/auth/login", json={"username": "regularuser", "password": "Pass123456"}
+        )
         assert response.status_code == 200
-        
+
         # Try to create user - should fail
         response = client.post(
-            "/api/v1/admin/users",
-            json={"username": "another", "password": "Pass123456"}
+            "/api/v1/admin/users", json={"username": "another", "password": "Pass123456"}
         )
         assert response.status_code == 403
 

@@ -2,15 +2,15 @@
 
 from litfoundry.catalog.engine import create_catalog_engine, run_alembic_upgrade
 from litfoundry.catalog.models import (
-    Base,
-    User,
-    AuthSettings,
-    LoginThrottle,
-    RefreshToken,
-    BootstrapToken,
     AuditEvent,
+    AuthSettings,
+    Base,
+    BootstrapToken,
     DirectoryConfig,
     DirectoryIdentityBinding,
+    LoginThrottle,
+    RefreshToken,
+    User,
 )
 
 __all__ = [

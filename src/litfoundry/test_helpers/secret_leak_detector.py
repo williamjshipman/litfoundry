@@ -1,6 +1,5 @@
 """Test helper to verify that secrets don't leak in logs, audit, or exports."""
 
-import re
 from pathlib import Path
 from typing import List, Optional, Set
 
@@ -17,6 +16,7 @@ class SecretLeakDetector:
 
         Args:
             secret: The secret value to look for (will be escaped for regex matching)
+
         """
         self.known_secrets.add(secret)
 
@@ -25,6 +25,7 @@ class SecretLeakDetector:
 
         Args:
             secrets: List of secret values to look for
+
         """
         self.known_secrets.update(secrets)
 
@@ -37,6 +38,7 @@ class SecretLeakDetector:
         Returns:
             List of tuples (line_number, line_content, matched_secret)
             Empty list if no leaks found
+
         """
         if not file_path.exists():
             return []
@@ -54,7 +56,9 @@ class SecretLeakDetector:
 
         return leaks
 
-    def scan_directory(self, directory: Path, pattern: Optional[str] = None) -> dict[str, List[tuple[int, str, str]]]:
+    def scan_directory(
+        self, directory: Path, pattern: Optional[str] = None
+    ) -> dict[str, List[tuple[int, str, str]]]:
         """Scan a directory for leaked secrets in files.
 
         Args:
@@ -65,6 +69,7 @@ class SecretLeakDetector:
         Returns:
             Dictionary mapping file paths to lists of leaks
             Empty dict if no leaks found
+
         """
         leaks_by_file = {}
 
@@ -94,6 +99,7 @@ class SecretLeakDetector:
 
         Returns:
             Dictionary mapping log file paths to lists of leaks
+
         """
         return self.scan_directory(logs_directory, pattern="*.log")
 
@@ -105,6 +111,7 @@ class SecretLeakDetector:
 
         Returns:
             Dictionary mapping JSON file paths to lists of leaks
+
         """
         return self.scan_directory(directory, pattern="*.json")
 
@@ -125,6 +132,7 @@ class SecretLeakDetector:
 
         Raises:
             AssertionError: If any secrets are found
+
         """
         all_leaks = {}
 
@@ -172,6 +180,7 @@ class SecretLeakDetector:
 
         Raises:
             AssertionError: If the secret is not found
+
         """
         leaks = self.scan_file(file_path)
         matched_secrets = [leaked_secret for _, _, leaked_secret in leaks]
@@ -198,6 +207,7 @@ def create_secret_leak_detector(*secrets: str) -> SecretLeakDetector:
 
     Returns:
         Initialized SecretLeakDetector
+
     """
     detector = SecretLeakDetector()
     detector.register_secrets(list(secrets))

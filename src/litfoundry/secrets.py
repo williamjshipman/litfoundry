@@ -4,13 +4,11 @@ Manages master key and session signing key generation, storage, and rotation.
 Provides AES-256-GCM encryption with key ID-based key rotation support.
 """
 
-import os
 import secrets
 from pathlib import Path
 from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives import hashes
 
 
 class SecretManager:
@@ -28,12 +26,11 @@ class SecretManager:
 
         Args:
             secret_material_dir: Path to the secret_material directory
+
         """
         self.secret_material_dir = Path(secret_material_dir)
         self.master_key_path = self.secret_material_dir / self.MASTER_KEY_FILE
-        self.session_signing_key_path = (
-            self.secret_material_dir / self.SESSION_SIGNING_KEY_FILE
-        )
+        self.session_signing_key_path = self.secret_material_dir / self.SESSION_SIGNING_KEY_FILE
 
     def ensure_keys_exist(self) -> None:
         """Create master key and session signing key if they don't exist.
@@ -59,6 +56,7 @@ class SecretManager:
 
         Raises:
             FileNotFoundError: If master key file does not exist
+
         """
         if not self.master_key_path.exists():
             raise FileNotFoundError(f"Master key not found at {self.master_key_path}")
@@ -72,6 +70,7 @@ class SecretManager:
 
         Raises:
             FileNotFoundError: If session signing key file does not exist
+
         """
         if not self.session_signing_key_path.exists():
             raise FileNotFoundError(
@@ -92,6 +91,7 @@ class SecretManager:
 
         Raises:
             FileNotFoundError: If master key does not exist
+
         """
         master_key = self.get_master_key()
         nonce = secrets.token_bytes(self.NONCE_SIZE_BYTES)
@@ -116,11 +116,12 @@ class SecretManager:
         Raises:
             FileNotFoundError: If master key does not exist
             ValueError: If decryption fails (invalid key or corrupted data)
+
         """
         if len(encrypted_data) < 13:  # 1 byte key_id + 12 bytes nonce
             raise ValueError("Encrypted data too short")
 
-        key_id = encrypted_data[0]
+        _key_id = encrypted_data[0]
         nonce = encrypted_data[1:13]
         ciphertext = encrypted_data[13:]
 
@@ -142,6 +143,7 @@ class SecretManager:
 
         Returns:
             New 512-bit session signing key as bytes
+
         """
         new_key = secrets.token_bytes(self.SIGNING_KEY_SIZE_BYTES)
         self.session_signing_key_path.write_bytes(new_key)
@@ -157,6 +159,7 @@ def _get_secret_manager() -> SecretManager:
     global _global_secret_manager
     if _global_secret_manager is None:
         from pathlib import Path
+
         secret_material_dir = Path.home() / ".litfoundry" / "secret_material"
         _global_secret_manager = SecretManager(secret_material_dir)
         _global_secret_manager.ensure_keys_exist()
@@ -165,14 +168,16 @@ def _get_secret_manager() -> SecretManager:
 
 def encrypt_secret(plaintext: str) -> str:
     """Encrypt a secret string and return base64-encoded result.
-    
+
     Args:
         plaintext: Secret string to encrypt
-        
+
     Returns:
         Base64-encoded encrypted bytes
+
     """
     import base64
+
     manager = _get_secret_manager()
     encrypted_bytes = manager.encrypt(plaintext.encode("utf-8"))
     return base64.b64encode(encrypted_bytes).decode("utf-8")
@@ -180,16 +185,17 @@ def encrypt_secret(plaintext: str) -> str:
 
 def decrypt_secret(encrypted_str: str) -> str:
     """Decrypt a base64-encoded secret string.
-    
+
     Args:
         encrypted_str: Base64-encoded encrypted bytes
-        
+
     Returns:
         Decrypted plaintext string
+
     """
     import base64
+
     manager = _get_secret_manager()
     encrypted_bytes = base64.b64decode(encrypted_str.encode("utf-8"))
     plaintext_bytes = manager.decrypt(encrypted_bytes)
     return plaintext_bytes.decode("utf-8")
-

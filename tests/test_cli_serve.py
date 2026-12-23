@@ -80,4 +80,3 @@ class TestServeCLI:
             )
             # Help should work fine
             assert result.exit_code == 0
-
