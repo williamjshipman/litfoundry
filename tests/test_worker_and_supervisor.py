@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
-from litfoundry.jobs.types import JobStatus
 from litfoundry.jobs.queue import JobQueue
+from litfoundry.jobs.types import JobStatus
 
 
 class TestWorkerAndSupervisor:
@@ -17,7 +17,7 @@ class TestWorkerAndSupervisor:
         """Test that the worker CLI command exists and shows help."""
         import subprocess
         import sys
-        
+
         result = subprocess.run(
             [sys.executable, "-m", "litfoundry.cli", "worker", "--help"],
             capture_output=True,
@@ -32,7 +32,7 @@ class TestWorkerAndSupervisor:
         """Test that the supervise CLI command exists and shows help."""
         import subprocess
         import sys
-        
+
         result = subprocess.run(
             [sys.executable, "-m", "litfoundry.cli", "supervise", "--help"],
             capture_output=True,
@@ -47,21 +47,23 @@ class TestWorkerAndSupervisor:
         """Test basic job queue workflow (enqueue, claim, execute)."""
         with tempfile.TemporaryDirectory() as tmpdir:
             catalog_path = Path(tmpdir) / "catalog.sqlite"
-            
+
             # Set up catalog
             run_alembic_upgrade(catalog_path, target_revision="head")
             engine = create_catalog_engine(catalog_path)
-            
+
             try:
                 # Create a test user directly with ORM
-                from litfoundry.catalog import User
                 from datetime import datetime, timezone
                 from uuid import uuid4
+
                 from sqlalchemy.orm import sessionmaker
-                
-                Session = sessionmaker(bind=engine)
-                session = Session()
-                
+
+                from litfoundry.catalog import User
+
+                session_factory = sessionmaker(bind=engine)
+                session = session_factory()
+
                 user = User(
                     id=str(uuid4()),
                     account_type="local",
@@ -79,29 +81,30 @@ class TestWorkerAndSupervisor:
                 session.commit()
                 user_id = user.id
                 session.close()
-                
+
                 # Enqueue a test job
                 queue = JobQueue(engine)
                 from litfoundry.jobs.handlers import create_test_job_handler
+
                 queue.register_handler("test", create_test_job_handler())
-                
+
                 job_id = queue.enqueue(
                     job_type="test",
                     user_id=user_id,
                     max_attempts=1,
                 )
-                
+
                 # Claim the job
                 job = queue.claim()
                 assert job is not None
                 assert job.id == job_id
                 assert job.status == JobStatus.RUNNING.value
-                
+
                 # Execute the job
                 temp_dir = Path(tmpdir) / "job_temp"
                 temp_dir.mkdir(exist_ok=True)
                 queue.execute_job(job, temp_dir)
-                
+
                 # Verify job completed
                 final_job = queue.get_job(job_id)
                 assert final_job.status == JobStatus.COMPLETED.value
@@ -111,4 +114,3 @@ class TestWorkerAndSupervisor:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-

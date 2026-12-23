@@ -33,9 +33,7 @@ class TestNamingCompliance:
         if pyproject.exists():
             content = pyproject.read_text()
             for name in self.FORBIDDEN_NAMES:
-                assert (
-                    name not in content.lower()
-                ), f"Found '{name}' in pyproject.toml"
+                assert name not in content.lower(), f"Found '{name}' in pyproject.toml"
 
     def test_no_forbidden_names_in_source(self):
         """Test that source code doesn't contain forbidden names in identifiers."""

@@ -1,7 +1,6 @@
 """Tests for secret storage and encryption."""
 
 import os
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -67,9 +66,7 @@ class TestSecretManagerKeyGeneration:
         with pytest.raises(FileNotFoundError, match="Master key not found"):
             manager.get_master_key()
 
-    def test_get_session_signing_key_raises_if_not_exists(
-        self, secret_material_dir: Path
-    ) -> None:
+    def test_get_session_signing_key_raises_if_not_exists(self, secret_material_dir: Path) -> None:
         """Verify that get_session_signing_key raises if key doesn't exist."""
         manager = SecretManager(secret_material_dir)
 
@@ -210,9 +207,7 @@ class TestSecretManagerEncryption:
 class TestSecretManagerKeyRotation:
     """Tests for session signing key rotation."""
 
-    def test_rotate_session_signing_key_creates_new_key(
-        self, secret_material_dir: Path
-    ) -> None:
+    def test_rotate_session_signing_key_creates_new_key(self, secret_material_dir: Path) -> None:
         """Verify that rotate_session_signing_key creates a new key."""
         manager = SecretManager(secret_material_dir)
         manager.ensure_keys_exist()
@@ -226,9 +221,7 @@ class TestSecretManagerKeyRotation:
         # File should contain the new key
         assert manager.get_session_signing_key() == new_key
 
-    def test_rotate_session_signing_key_returns_bytes(
-        self, secret_material_dir: Path
-    ) -> None:
+    def test_rotate_session_signing_key_returns_bytes(self, secret_material_dir: Path) -> None:
         """Verify that rotate_session_signing_key returns the new key."""
         manager = SecretManager(secret_material_dir)
         manager.ensure_keys_exist()
@@ -274,6 +267,7 @@ class TestSecretManagerPortability:
 
         # Copy master key
         import shutil
+
         shutil.copy2(manager1.master_key_path, other_secret_dir / "master.key")
 
         # Create new manager with copied key
@@ -304,6 +298,7 @@ class TestSecretManagerPortability:
 
         # Simulate backup by copying secret_material directory
         import shutil
+
         backup_dir = tmp_path / "backup" / "secret_material"
         shutil.copytree(machine1_dir, backup_dir)
 

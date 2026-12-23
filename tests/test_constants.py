@@ -16,7 +16,8 @@ class TestProductConstants:
 
     def test_description_exact(self):
         """Test description matches spec exactly."""
-        expected = "Open-source software for systematic literature reviews, PRISMA workflows and bibliometric analysis."
+        expected = ("Open-source software for systematic literature reviews, PRISMA workflows and "
+         "bibliometric analysis.")
         assert ProductConstants.DESCRIPTION == expected
 
     def test_license(self):

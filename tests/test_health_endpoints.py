@@ -1,8 +1,8 @@
 """Tests for health check endpoints."""
 
-import os
 import tempfile
 from pathlib import Path
+
 import pytest
 
 
@@ -11,11 +11,11 @@ def app_with_initialized_data_root():
     """Create a Flask app with an initialized data root."""
     from litfoundry.app import create_app
     from litfoundry.initialization import initialize_data_root
-    
+
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         initialize_data_root(root)
-        
+
         config = {
             "LITFOUNDRY_DATA_ROOT": str(root),
             "TESTING": True,
@@ -28,7 +28,7 @@ def app_with_initialized_data_root():
 def app_with_missing_data_root():
     """Create a Flask app with a missing data root."""
     from litfoundry.app import create_app
-    
+
     config = {
         "LITFOUNDRY_DATA_ROOT": "/nonexistent/path/that/does/not/exist",
         "TESTING": True,
@@ -41,7 +41,7 @@ def app_with_missing_data_root():
 def app_with_broken_data_root():
     """Create a Flask app with a broken (uninitialized) data root."""
     from litfoundry.app import create_app
-    
+
     with tempfile.TemporaryDirectory() as tmpdir:
         # Create directory but don't initialize it
         config = {
@@ -141,7 +141,7 @@ class TestHealthReadyEndpoint:
         app, _ = app_with_initialized_data_root
         client = app.test_client()
         response = client.get("/api/v1/health/ready")
-        
+
         assert response.status_code == 200
         assert "status" in response.json
         assert response.json["status"] == "ready"
@@ -151,7 +151,7 @@ class TestHealthReadyEndpoint:
         app, _ = app_with_missing_data_root
         client = app.test_client()
         response = client.get("/api/v1/health/ready")
-        
+
         assert response.status_code == 503
         assert "status" in response.json
         assert response.json["status"] == "not_ready"
@@ -165,10 +165,10 @@ class TestHealthEndpointIntegration:
         """Test that both /live and /ready endpoints are accessible."""
         app, _ = app_with_initialized_data_root
         client = app.test_client()
-        
+
         live_response = client.get("/api/v1/health/live")
         ready_response = client.get("/api/v1/health/ready")
-        
+
         assert live_response.status_code == 200
         assert ready_response.status_code == 200
 
@@ -176,43 +176,44 @@ class TestHealthEndpointIntegration:
         """Test that endpoints only accept GET requests."""
         app, _ = app_with_initialized_data_root
         client = app.test_client()
-        
+
         # POST should not be allowed
         live_post = client.post("/api/v1/health/live")
         ready_post = client.post("/api/v1/health/ready")
-        
+
         # Should return 405 Method Not Allowed
         assert live_post.status_code == 405
         assert ready_post.status_code == 405
 
     def test_ready_with_empty_database(self):
         """Test that /ready returns 503 when database exists but is empty (no schema)."""
-        from litfoundry.app import create_app
         import sqlite3
         import tempfile
-        
+
+        from litfoundry.app import create_app
+
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             root.mkdir(exist_ok=True)
-            
+
             # Create initialized marker
             (root / ".initialized").touch()
-            
+
             # Create an empty catalogue database (no schema)
             catalogue_db = root / "catalog.sqlite"
             conn = sqlite3.connect(str(catalogue_db))
             conn.execute("SELECT 1")  # Just open and close
             conn.close()
-            
+
             config = {
                 "LITFOUNDRY_DATA_ROOT": str(root),
                 "TESTING": True,
             }
             app = create_app(config)
             client = app.test_client()
-            
+
             response = client.get("/api/v1/health/ready")
-            
+
             # Should fail because schema is not initialized
             assert response.status_code == 503
             assert response.json["status"] == "not_ready"
@@ -222,20 +223,21 @@ class TestHealthEndpointIntegration:
         """Test that /ready distinguishes schema errors from connectivity errors."""
         app, root = app_with_initialized_data_root
         client = app.test_client()
-        
+
         # Healthy state
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
-        
+
         # Now corrupt the database to simulate schema failure
         # Delete a required table
         import sqlite3
+
         catalogue_db = root / "catalog.sqlite"
         conn = sqlite3.connect(str(catalogue_db))
         conn.execute("DROP TABLE system_settings")
         conn.commit()
         conn.close()
-        
+
         # Should now report not ready with schema error
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 503
@@ -246,7 +248,7 @@ class TestHealthEndpointIntegration:
         """Test that calling /live doesn't modify application state."""
         app, _ = app_with_initialized_data_root
         client = app.test_client()
-        
+
         # Call /live multiple times
         for _ in range(5):
             response = client.get("/api/v1/health/live")

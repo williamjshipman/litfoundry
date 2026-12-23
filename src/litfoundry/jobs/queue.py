@@ -1,22 +1,25 @@
 """Background job queue implementation."""
 
-import logging
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Callable, Dict, Any, List
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
-from contextlib import contextmanager
 
-from sqlalchemy import text, and_, select
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from litfoundry.jobs.types import (
-    Job, JobStatus, WriteScope, JobProgress, JobResult,
-    RetryableError, NonRetryableError
+    Job,
+    JobProgress,
+    JobResult,
+    JobStatus,
+    NonRetryableError,
+    RetryableError,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,13 +34,15 @@ MAX_RUNNING_JOBS_GLOBAL = 20  # Maximum jobs running across all users
 MAX_RUNNING_JOBS_PER_USER = 5  # Maximum jobs running per user
 
 
-class JobCancelled(Exception):
+class JobCancelled(Exception):  # noqa: N818 (preserve exception API)
     """Exception raised when a job is cancelled."""
+
     pass
 
 
-class BarrierFrozen(Exception):
+class BarrierFrozen(Exception):  # noqa: N818 (preserve exception API)
     """Exception raised when the barrier is raised during a write."""
+
     pass
 
 
@@ -53,13 +58,14 @@ class JobContext:
         worker_id: str,
     ):
         """Initialize job context.
-        
+
         Args:
             job: The job being executed
             session: SQLAlchemy session for the catalogue database
             temp_dir: Temporary directory for the job
             queue: The job queue
             worker_id: ID of the worker running this job
+
         """
         self.job = job
         self.session = session
@@ -72,57 +78,58 @@ class JobContext:
 
     def checkpoint(self) -> None:
         """Checkpoint the job.
-        
+
         This method:
         - Checks if the job was cancelled
         - Blocks if the barrier is raised
         - Renews the lease if needed
-        
+
         Raises:
             JobCancelled: If the job was cancelled
             BarrierFrozen: If the barrier is raised and write times out
+
         """
         now = time.time()
-        
+
         # Check if we need to renew the lease
         if now - self._last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
             self.queue._renew_lease(self.job.id, self.worker_id)
             self._last_heartbeat = now
-        
+
         # Check if the job was cancelled
         self.queue._check_cancelled(self.job.id)
-        
+
         # Wait for barrier if it's raised
         self.queue._wait_for_barrier()
-        
+
         self._last_checkpoint = now
 
     def progress(self, data: JobProgress) -> None:
         """Update job progress.
-        
+
         Args:
             data: Progress data
+
         """
         self.progress_data = data
         self.queue._update_progress(self.job.id, data)
 
     def authorize(self, required_role: str = "editor") -> bool:
         """Check if the requester is still authorized.
-        
+
         Must be called before job starts and before persisting results.
-        
+
         Args:
             required_role: Required role (editor, viewer, etc.)
-            
+
         Returns:
             True if authorized, False otherwise
+
         """
         if self.job.project_id is None:
             return True  # System jobs have no project auth requirement
-        
-        return self.queue._check_authorization(
-            self.job.user_id, self.job.project_id, required_role
-        )
+
+        return self.queue._check_authorization(self.job.user_id, self.job.project_id, required_role)
 
     def write_unit(
         self,
@@ -130,13 +137,14 @@ class JobContext:
         project_id: str,
     ) -> "WriteUnit":
         """Start a write unit.
-        
+
         Args:
             operation: Type of write (append, records, project)
             project_id: Project being written to
-            
+
         Returns:
             Context manager for the write unit
+
         """
         return WriteUnit(
             self.queue,
@@ -159,13 +167,14 @@ class WriteUnit:
         scope_json: Optional[str],
     ):
         """Initialize write unit.
-        
+
         Args:
             queue: The job queue
             job_id: ID of the job performing the write
             project_id: Project being written to
             operation: Type of write (append, records, project)
             scope_json: Scope data (for records scope, contains work_ids)
+
         """
         self.queue = queue
         self.job_id = job_id
@@ -182,10 +191,10 @@ class WriteUnit:
             self.project_id,
             self.operation,
         )
-        
+
         # Check barrier (will block if frozen, raise BarrierFrozen on timeout)
         self.queue._check_barrier_for_write()
-        
+
         # Check write scope conflicts
         if self.operation == "records" and self.scope_json:
             scope_data = json.loads(self.scope_json)
@@ -193,7 +202,7 @@ class WriteUnit:
             self.queue._check_record_locks(self.project_id, work_ids)
         elif self.operation == "project":
             self.queue._check_project_busy(self.project_id)
-        
+
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -208,10 +217,11 @@ class JobQueue:
 
     def __init__(self, catalog_engine: Engine, worker_id: Optional[str] = None):
         """Initialize the job queue.
-        
+
         Args:
             catalog_engine: SQLAlchemy engine for the catalogue database
             worker_id: ID of the worker (auto-generated if not provided)
+
         """
         self.catalog_engine = catalog_engine
         self.worker_id = worker_id or str(uuid4())
@@ -228,10 +238,11 @@ class JobQueue:
         handler: Callable[[JobContext], JobResult],
     ) -> None:
         """Register a job handler.
-        
+
         Args:
             job_type: Type of job (e.g., "import", "merge")
             handler: Callable that executes the job
+
         """
         self._job_handlers[job_type] = handler
 
@@ -247,7 +258,7 @@ class JobQueue:
         max_attempts: int = 3,
     ) -> str:
         """Enqueue a job.
-        
+
         Args:
             job_type: Type of job
             user_id: User who requested the job
@@ -257,26 +268,25 @@ class JobQueue:
             idempotency_key: Client-supplied idempotency key
             correlation_id: Trace correlation ID
             max_attempts: Maximum retry attempts
-            
+
         Returns:
             Job ID
+
         """
         with self.catalog_engine.begin() as conn:
             job_id = str(uuid4())
             now = datetime.now(timezone.utc)
-            
+
             # If idempotency_key is provided, check if we already have this job
             if idempotency_key:
                 result = conn.execute(
-                    text(
-                        "SELECT id FROM jobs WHERE user_id = :user_id AND idempotency_key = :key"
-                    ),
+                    text("SELECT id FROM jobs WHERE user_id = :user_id AND idempotency_key = :key"),
                     {"user_id": user_id, "key": idempotency_key},
                 )
                 existing = result.scalar()
                 if existing:
                     return existing
-            
+
             # Insert new job
             conn.execute(
                 text(
@@ -309,35 +319,34 @@ class JobQueue:
                     "updated_at": now,
                 },
             )
-        
+
         return job_id
 
     def claim(self) -> Optional[Job]:
         """Claim the next available job.
-        
+
         Uses atomic UPDATE ... SELECT to claim a single job.
         This is safe under SQLite's database-level write lock.
         Respects global and per-user concurrency limits.
-        
+
         Returns:
             Job if one was claimed, None if queue is empty or limits exceeded
+
         """
         now = datetime.now(timezone.utc)
-        
+
         with self.catalog_engine.begin() as conn:
             # First, reclaim expired leases
             self._reclaim_expired_leases(conn, now)
-            
+
             # Check global concurrency limit before attempting claim
             result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE status = :running"
-                ),
+                text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                 {"running": JobStatus.RUNNING.value},
             )
             if result.scalar() >= MAX_RUNNING_JOBS_GLOBAL:
                 return None
-            
+
             # Find the next queued job (but don't claim yet if user limit would be exceeded)
             result = conn.execute(
                 text(
@@ -357,19 +366,17 @@ class JobQueue:
             next_job_row = result.fetchone()
             if not next_job_row:
                 return None
-            
+
             job_id, user_id = next_job_row
-            
+
             # Check per-user concurrency limit
             result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"
-                ),
+                text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
                 {"user_id": user_id, "running": JobStatus.RUNNING.value},
             )
             if result.scalar() >= MAX_RUNNING_JOBS_PER_USER:
                 return None
-            
+
             # Atomic claim: update the job with our lease
             result = conn.execute(
                 text(
@@ -391,11 +398,11 @@ class JobQueue:
                     "updated_at": now,
                 },
             )
-            
+
             # If nothing was claimed, someone beat us to it
             if result.rowcount == 0:
                 return None
-            
+
             # Get the job we just claimed
             result = conn.execute(
                 text("SELECT * FROM jobs WHERE id = :id"),
@@ -404,40 +411,21 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return None
-            
-            return self._row_to_job(row)
 
-    def get_job(self, job_id: str) -> Optional[Job]:
-        """Get a job by ID.
-        
-        Args:
-            job_id: Job ID
-            
-        Returns:
-            Job if found, None otherwise
-        """
-        with self.catalog_engine.connect() as conn:
-            result = conn.execute(
-                text("SELECT * FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return None
-            
             return self._row_to_job(row)
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel a job.
-        
+
         Args:
             job_id: Job ID
-            
+
         Returns:
             True if the job was cancelled, False if already complete
+
         """
         now = datetime.now(timezone.utc)
-        
+
         with self.catalog_engine.begin() as conn:
             # Get current job status
             result = conn.execute(
@@ -447,9 +435,9 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return False
-            
+
             current_status = row[0]
-            
+
             # Move to appropriate terminal state
             if current_status == JobStatus.QUEUED.value:
                 new_status = JobStatus.CANCELLED.value
@@ -458,7 +446,7 @@ class JobQueue:
             else:
                 # Already in terminal state
                 return False
-            
+
             conn.execute(
                 text(
                     """
@@ -472,7 +460,7 @@ class JobQueue:
                     "updated_at": now,
                 },
             )
-            
+
             return True
 
     def mark_completed(
@@ -481,14 +469,15 @@ class JobQueue:
         progress: Optional[JobProgress] = None,
     ) -> None:
         """Mark a job as completed.
-        
+
         Args:
             job_id: Job ID
             progress: Final progress data
+
         """
         now = datetime.now(timezone.utc)
         progress_json = json.dumps(progress.to_dict()) if progress else None
-        
+
         with self.catalog_engine.begin() as conn:
             # Validate state transition
             result = conn.execute(
@@ -498,12 +487,12 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return
-            
+
             current_status = JobStatus(row[0])
             if current_status != JobStatus.RUNNING:
                 logger.warning(f"Cannot transition {current_status.value} -> completed")
                 return
-            
+
             conn.execute(
                 text(
                     """
@@ -535,16 +524,17 @@ class JobQueue:
         is_retryable: bool = False,
     ) -> None:
         """Mark a job as failed.
-        
+
         Args:
             job_id: Job ID
             error_code: Error code (will be JOB_FAILED for non-retryable)
             error_message: Error message (will be redacted)
             error_cause: Typed error cause (e.g., FORBIDDEN, SOURCE_ACCESS_DENIED)
             is_retryable: Whether the error is retryable
+
         """
         now = datetime.now(timezone.utc)
-        
+
         with self.catalog_engine.begin() as conn:
             # Get current job
             result = conn.execute(
@@ -558,15 +548,15 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return
-            
+
             attempt, max_attempts, current_status = row
             current_status = JobStatus(current_status)
-            
+
             # Validate state transitions
             if current_status not in (JobStatus.RUNNING, JobStatus.QUEUED):
                 logger.warning(f"Cannot transition {current_status.value} -> failed")
                 return
-            
+
             # Decide next status
             if is_retryable and attempt < max_attempts:
                 status = JobStatus.QUEUED.value
@@ -574,10 +564,10 @@ class JobQueue:
             else:
                 status = JobStatus.FAILED.value
                 next_attempt = attempt
-            
+
             # Use JOB_FAILED for non-retryable failures
             final_error_code = "JOB_FAILED" if status == JobStatus.FAILED.value else error_code
-            
+
             conn.execute(
                 text(
                     """
@@ -612,10 +602,11 @@ class JobQueue:
         temp_dir: Path,
     ) -> None:
         """Execute a job.
-        
+
         Args:
             job: Job to execute
             temp_dir: Temporary directory for the job
+
         """
         if job.type not in self._job_handlers:
             logger.error(f"No handler for job type: {job.type}")
@@ -626,9 +617,9 @@ class JobQueue:
                 "HANDLER_NOT_FOUND",
             )
             return
-        
+
         handler = self._job_handlers[job.type]
-        
+
         try:
             # Check authorization before starting
             with self.catalog_engine.connect() as conn:
@@ -642,7 +633,7 @@ class JobQueue:
                         "FORBIDDEN",
                     )
                     return
-            
+
             # Create job context and execute
             with self.catalog_engine.begin() as conn:
                 session = Session(bind=self.catalog_engine)
@@ -653,10 +644,10 @@ class JobQueue:
                     queue=self,
                     worker_id=self.worker_id,
                 )
-                
+
                 try:
                     result = handler(ctx)
-                    
+
                     if result.status == JobStatus.COMPLETED:
                         self.mark_completed(job.id, result.progress)
                     elif result.status == JobStatus.PARTIAL:
@@ -670,11 +661,11 @@ class JobQueue:
                         )
                 finally:
                     session.close()
-        
+
         except JobCancelled:
             logger.info(f"Job {job.id} was cancelled")
             self.mark_cancelled(job.id)
-        
+
         except RetryableError as e:
             logger.error(f"Job {job.id} failed with retryable error: {e}")
             self.mark_failed(
@@ -683,7 +674,7 @@ class JobQueue:
                 str(e),
                 is_retryable=True,
             )
-        
+
         except NonRetryableError as e:
             logger.error(f"Job {job.id} failed with non-retryable error: {e}")
             self.mark_failed(
@@ -692,7 +683,7 @@ class JobQueue:
                 str(e),
                 e.error_cause,
             )
-        
+
         except Exception as e:
             logger.exception(f"Job {job.id} failed with exception: {e}")
             self.mark_failed(
@@ -708,14 +699,15 @@ class JobQueue:
         progress: Optional[JobProgress] = None,
     ) -> None:
         """Mark a job as partial (some parts succeeded, some failed).
-        
+
         Args:
             job_id: Job ID
             progress: Final progress data
+
         """
         now = datetime.now(timezone.utc)
         progress_json = json.dumps(progress.to_dict()) if progress else None
-        
+
         with self.catalog_engine.begin() as conn:
             # Validate state transition
             result = conn.execute(
@@ -725,12 +717,12 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return
-            
+
             current_status = JobStatus(row[0])
             if current_status != JobStatus.RUNNING:
                 logger.warning(f"Cannot transition {current_status.value} -> partial")
                 return
-            
+
             conn.execute(
                 text(
                     """
@@ -755,12 +747,13 @@ class JobQueue:
 
     def mark_cancelled(self, job_id: str) -> None:
         """Mark a job as cancelled.
-        
+
         Args:
             job_id: Job ID
+
         """
         now = datetime.now(timezone.utc)
-        
+
         with self.catalog_engine.begin() as conn:
             # Validate state transition
             result = conn.execute(
@@ -770,12 +763,12 @@ class JobQueue:
             row = result.fetchone()
             if not row:
                 return
-            
+
             current_status = JobStatus(row[0])
             if current_status not in (JobStatus.CANCELLING, JobStatus.RUNNING):
                 logger.warning(f"Cannot transition {current_status.value} -> cancelled")
                 return
-            
+
             conn.execute(
                 text(
                     """
@@ -798,12 +791,13 @@ class JobQueue:
 
     def get_job(self, job_id: str) -> Optional[Job]:
         """Get a job by ID.
-        
+
         Args:
             job_id: Job ID
-            
+
         Returns:
             Job object if found, None otherwise
+
         """
         with self.catalog_engine.connect() as conn:
             result = conn.execute(
@@ -817,30 +811,30 @@ class JobQueue:
 
     def list_jobs(self, user_id: Optional[str] = None, limit: int = 50) -> List[Job]:
         """List jobs, optionally filtered by user.
-        
+
         Args:
             user_id: If provided, list only this user's jobs
             limit: Maximum number of jobs to return
-            
+
         Returns:
             List of Job objects ordered by created_at desc
+
         """
         with self.catalog_engine.connect() as conn:
             if user_id:
                 result = conn.execute(
                     text(
-                        "SELECT * FROM jobs WHERE user_id = :user_id ORDER BY created_at DESC LIMIT :limit"
+                        ("SELECT * FROM jobs WHERE user_id = :user_id ORDER BY created_at "
+                         "DESC LIMIT :limit")
                     ),
                     {"user_id": user_id, "limit": limit},
                 )
             else:
                 result = conn.execute(
-                    text(
-                        "SELECT * FROM jobs ORDER BY created_at DESC LIMIT :limit"
-                    ),
+                    text("SELECT * FROM jobs ORDER BY created_at DESC LIMIT :limit"),
                     {"limit": limit},
                 )
-            
+
             jobs = []
             for row in result.fetchall():
                 jobs.append(self._row_to_job(row))
@@ -848,17 +842,18 @@ class JobQueue:
 
     def get_queue_health(self) -> Dict[str, Any]:
         """Get job queue health statistics.
-        
+
         Returns:
             Dict with keys:
             - queued_count: Number of queued jobs
             - running_count: Number of running jobs
             - failed_count: Number of failed jobs (in last 24h)
             - worker_heartbeats: List of {worker_id, last_heartbeat, status}
+
         """
         now = datetime.now(timezone.utc)
         day_ago = now - timedelta(days=1)
-        
+
         with self.catalog_engine.connect() as conn:
             # Queued jobs
             result = conn.execute(
@@ -867,7 +862,7 @@ class JobQueue:
                 """)
             )
             queued_count = result.scalar()
-            
+
             # Running jobs
             result = conn.execute(
                 text("""
@@ -875,7 +870,7 @@ class JobQueue:
                 """)
             )
             running_count = result.scalar()
-            
+
             # Failed jobs (last 24h)
             result = conn.execute(
                 text("""
@@ -885,7 +880,7 @@ class JobQueue:
                 {"day_ago": day_ago},
             )
             failed_count = result.scalar()
-            
+
             # Active workers (have running jobs with active leases)
             result = conn.execute(
                 text("""
@@ -895,7 +890,7 @@ class JobQueue:
                 {"now": now},
             )
             worker_ids = [row[0] for row in result.fetchall()]
-            
+
             worker_heartbeats = []
             for worker_id in worker_ids:
                 # Find most recent job update for this worker
@@ -907,162 +902,26 @@ class JobQueue:
                     {"worker_id": worker_id},
                 )
                 last_heartbeat = result.scalar()
-                
+
                 # Check if worker is still alive
                 is_alive = False
                 if last_heartbeat:
                     is_alive = (now - last_heartbeat).total_seconds() < LEASE_DURATION_SECONDS
-                
-                worker_heartbeats.append({
-                    "worker_id": worker_id,
-                    "last_heartbeat": last_heartbeat.isoformat() if last_heartbeat else None,
-                    "status": "active" if is_alive else "stale",
-                })
-        
+
+                worker_heartbeats.append(
+                    {
+                        "worker_id": worker_id,
+                        "last_heartbeat": last_heartbeat.isoformat() if last_heartbeat else None,
+                        "status": "active" if is_alive else "stale",
+                    }
+                )
+
         return {
             "queued_count": queued_count,
             "running_count": running_count,
             "failed_count": failed_count,
             "worker_heartbeats": worker_heartbeats,
         }
-        """Cancel all active jobs for a project.
-        
-        Called when a project is deleted. Cancels all queued/running jobs.
-        
-        Args:
-            project_id: Project ID
-            
-        Returns:
-            Number of jobs cancelled
-        """
-        now = datetime.now(timezone.utc)
-        
-        with self.catalog_engine.begin() as conn:
-            # Get all non-terminal jobs for project
-            result = conn.execute(
-                text("""
-                    SELECT id, status FROM jobs
-                    WHERE project_id = :project_id
-                        AND status IN ('queued', 'running', 'cancelling')
-                """),
-                {"project_id": project_id},
-            )
-            
-            job_ids = []
-            for row in result.fetchall():
-                job_id, status = row
-                job_ids.append((job_id, JobStatus(status)))
-            
-            if not job_ids:
-                return 0
-            
-            # Cancel each job appropriately
-            for job_id, current_status in job_ids:
-                if current_status == JobStatus.QUEUED:
-                    new_status = JobStatus.CANCELLED
-                    conn.execute(
-                        text("""
-                            UPDATE jobs SET
-                                status = :status,
-                                completed_at = :completed_at,
-                                lease_owner = NULL,
-                                lease_expires_at = NULL,
-                                updated_at = :updated_at
-                            WHERE id = :id
-                        """),
-                        {
-                            "status": new_status.value,
-                            "completed_at": now,
-                            "id": job_id,
-                            "updated_at": now,
-                        },
-                    )
-                elif current_status == JobStatus.RUNNING:
-                    conn.execute(
-                        text("""
-                            UPDATE jobs SET
-                                status = :status,
-                                updated_at = :updated_at
-                            WHERE id = :id
-                        """),
-                        {
-                            "status": JobStatus.CANCELLING.value,
-                            "id": job_id,
-                            "updated_at": now,
-                        },
-                    )
-            
-            return len(job_ids)
-        """Cancel a job (idempotent).
-        
-        Moves queued -> cancelled or running -> cancelling.
-        The actual transition to cancelled happens at the next checkpoint.
-        
-        Args:
-            job_id: Job ID
-        """
-        now = datetime.now(timezone.utc)
-        
-        with self.catalog_engine.begin() as conn:
-            # Get current job status
-            result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return  # Job doesn't exist (already deleted or never was)
-            
-            current_status = JobStatus(row[0])
-            
-            # If already cancelled/cancelling, return immediately (idempotent)
-            if current_status in (JobStatus.CANCELLED, JobStatus.CANCELLING):
-                return
-            
-            # If completed/failed, can't cancel
-            if current_status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.PARTIAL):
-                return  # Job already finished
-            
-            # If queued, move directly to cancelled
-            if current_status == JobStatus.QUEUED:
-                new_status = JobStatus.CANCELLED
-                conn.execute(
-                    text(
-                        """
-                        UPDATE jobs SET
-                            status = :status,
-                            completed_at = :completed_at,
-                            lease_owner = NULL,
-                            lease_expires_at = NULL,
-                            updated_at = :updated_at
-                        WHERE id = :id
-                        """
-                    ),
-                    {
-                        "status": new_status.value,
-                        "completed_at": now,
-                        "id": job_id,
-                        "updated_at": now,
-                    },
-                )
-            
-            # If running, move to cancelling
-            elif current_status == JobStatus.RUNNING:
-                conn.execute(
-                    text(
-                        """
-                        UPDATE jobs SET
-                            status = :status,
-                            updated_at = :updated_at
-                        WHERE id = :id
-                        """
-                    ),
-                    {
-                        "status": JobStatus.CANCELLING.value,
-                        "id": job_id,
-                        "updated_at": now,
-                    },
-                )
 
     # Private helper methods
 
@@ -1089,7 +948,7 @@ class JobQueue:
                 "now": now,
             },
         )
-        
+
         # Jobs with expired leases that have reached max attempts
         conn.execute(
             text(
@@ -1119,7 +978,7 @@ class JobQueue:
     def _renew_lease(self, job_id: str, worker_id: str) -> None:
         """Renew the lease for a running job."""
         now = datetime.now(timezone.utc)
-        
+
         with self.catalog_engine.begin() as conn:
             conn.execute(
                 text(
@@ -1156,7 +1015,7 @@ class JobQueue:
         """Update job progress."""
         now = datetime.now(timezone.utc)
         progress_json = json.dumps(progress.to_dict())
-        
+
         with self.catalog_engine.begin() as conn:
             conn.execute(
                 text(
@@ -1200,7 +1059,7 @@ class JobQueue:
         row = result.fetchone()
         if row and row[0] == "admin":
             return True
-        
+
         # Check project ACL
         result = conn.execute(
             text(
@@ -1211,14 +1070,14 @@ class JobQueue:
         row = result.fetchone()
         if not row:
             return False
-        
+
         # Simple role check (assumes editor includes all previous roles)
         user_role = row[0]
         if required_role == "viewer":
             return user_role in ("viewer", "editor")
         elif required_role == "editor":
             return user_role == "editor"
-        
+
         return False
 
     def _register_active_writer(
@@ -1231,12 +1090,13 @@ class JobQueue:
         writer_id = str(uuid4())
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-        
+
         with self.catalog_engine.begin() as conn:
             conn.execute(
                 text(
                     """
-                    INSERT INTO active_writers (id, job_id, project_id, scope, lease_expires_at, registered_at)
+                    INSERT INTO active_writers (id, job_id, project_id, scope,
+                        lease_expires_at, registered_at)
                     VALUES (:id, :job_id, :project_id, :scope, :expires_at, :now)
                     """
                 ),
@@ -1249,7 +1109,7 @@ class JobQueue:
                     "now": now,
                 },
             )
-        
+
         return writer_id
 
     def _unregister_active_writer(self, writer_id: str) -> None:
@@ -1263,12 +1123,14 @@ class JobQueue:
     def _wait_for_barrier(self) -> None:
         """Wait for the barrier to be released if it's raised."""
         from litfoundry.jobs.write import WriteCoordinator
+
         coordinator = WriteCoordinator(self.catalog_engine)
         coordinator._wait_for_barrier()
 
     def _check_barrier_for_write(self) -> None:
         """Check barrier for a write operation."""
-        from litfoundry.jobs.write import WriteCoordinator, BarrierFrozen
+        from litfoundry.jobs.write import BarrierFrozen, WriteCoordinator
+
         coordinator = WriteCoordinator(self.catalog_engine)
         try:
             coordinator._check_barrier_for_write(timeout_seconds=2)
@@ -1278,6 +1140,7 @@ class JobQueue:
     def _check_record_locks(self, project_id: str, work_ids: List[str]) -> None:
         """Check if any work IDs are locked by running jobs."""
         from litfoundry.jobs.write import WriteCoordinator
+
         coordinator = WriteCoordinator(self.catalog_engine)
         try:
             coordinator._check_record_locks(project_id, work_ids)
@@ -1289,6 +1152,7 @@ class JobQueue:
     def _check_project_busy(self, project_id: str) -> None:
         """Check if the project is busy with another write."""
         from litfoundry.jobs.write import WriteCoordinator
+
         coordinator = WriteCoordinator(self.catalog_engine)
         try:
             coordinator._check_project_busy(project_id)
@@ -1299,16 +1163,15 @@ class JobQueue:
 
     def _check_concurrency_limits(self, user_id: str) -> bool:
         """Check if a user has exceeded concurrency limits.
-        
+
         Returns:
             True if limits allow a new job, False if limits exceeded
+
         """
         with self.catalog_engine.connect() as conn:
             # Check global limit
             result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE status = :running"
-                ),
+                text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                 {"running": JobStatus.RUNNING.value},
             )
             global_running = result.scalar()
@@ -1320,15 +1183,14 @@ class JobQueue:
 
             # Check per-user limit
             result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"
-                ),
+                text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
                 {"user_id": user_id, "running": JobStatus.RUNNING.value},
             )
             user_running = result.scalar()
             if user_running >= MAX_RUNNING_JOBS_PER_USER:
                 logger.warning(
-                    f"User {user_id} concurrency limit reached ({user_running}/{MAX_RUNNING_JOBS_PER_USER})"
+                    f"User {user_id} concurrency limit reached "
+                    f"({user_running}/{MAX_RUNNING_JOBS_PER_USER})"
                 )
                 return False
 
@@ -1336,12 +1198,13 @@ class JobQueue:
 
     def get_running_jobs_count(self, user_id: Optional[str] = None) -> int:
         """Get the number of running jobs globally or for a user.
-        
+
         Args:
             user_id: If provided, count only this user's jobs
-            
+
         Returns:
             Number of running jobs
+
         """
         with self.catalog_engine.connect() as conn:
             if user_id:
@@ -1353,9 +1216,7 @@ class JobQueue:
                 )
             else:
                 result = conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM jobs WHERE status = :running"
-                    ),
+                    text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                     {"running": JobStatus.RUNNING.value},
                 )
             return result.scalar()

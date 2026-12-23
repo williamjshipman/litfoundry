@@ -2,23 +2,22 @@
 
 from datetime import datetime
 from typing import Optional
-from uuid import UUID
-import json
 
-from sqlalchemy import ForeignKey, String, Integer, Boolean, DateTime, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     """SQLAlchemy declarative base for all catalogue models."""
+
     pass
 
 
 class User(Base):
     """User account model (local or directory)."""
-    
+
     __tablename__ = "users"
-    
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     account_type: Mapped[str] = mapped_column(String(16), nullable=False)
     username: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -31,7 +30,7 @@ class User(Base):
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    
+
     # Relationships
     refresh_tokens: Mapped[list["RefreshToken"]] = relationship(
         "RefreshToken", back_populates="user", cascade="all, delete-orphan"
@@ -43,9 +42,9 @@ class User(Base):
 
 class AuthSettings(Base):
     """Global authentication settings (single row)."""
-    
+
     __tablename__ = "auth_settings"
-    
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     password_policy_json: Mapped[str] = mapped_column(Text, nullable=False)
     access_token_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
@@ -58,9 +57,9 @@ class AuthSettings(Base):
 
 class LoginThrottle(Base):
     """Sliding-window throttling state for login attempts."""
-    
+
     __tablename__ = "login_throttle"
-    
+
     key: Mapped[str] = mapped_column(String(128), primary_key=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -69,26 +68,28 @@ class LoginThrottle(Base):
 
 class RefreshToken(Base):
     """Issued refresh token with family tracking for reuse detection."""
-    
+
     __tablename__ = "refresh_tokens"
-    
+
     jti: Mapped[str] = mapped_column(String(255), primary_key=True)
-    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
     family_id: Mapped[str] = mapped_column(String(255), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     replaced_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    
+
     # Relationship
     user: Mapped["User"] = relationship("User", back_populates="refresh_tokens")
 
 
 class BootstrapToken(Base):
     """Single-use bootstrap token for first-run setup."""
-    
+
     __tablename__ = "bootstrap_tokens"
-    
+
     token_hash: Mapped[str] = mapped_column(String(255), primary_key=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -96,11 +97,13 @@ class BootstrapToken(Base):
 
 class AuditEvent(Base):
     """System audit trail of sensitive actions."""
-    
+
     __tablename__ = "audit_events"
-    
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    actor_user_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    actor_user_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
     resource_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
@@ -110,16 +113,16 @@ class AuditEvent(Base):
     request_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     ip_address: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    
+
     # Relationship
     actor_user: Mapped[Optional["User"]] = relationship("User", back_populates="audit_events")
 
 
 class DirectoryConfig(Base):
     """Active Directory configuration (single row when enabled)."""
-    
+
     __tablename__ = "directory_config"
-    
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     domain_name: Mapped[str] = mapped_column(String(255), nullable=False)
     netbios_name: Mapped[Optional[str]] = mapped_column(String(15), nullable=True)
@@ -144,46 +147,54 @@ class DirectoryConfig(Base):
 
 class DirectoryIdentityBinding(Base):
     """Binding between a LitFoundry user and an Active Directory identity."""
-    
+
     __tablename__ = "directory_identity_bindings"
-    
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
     sid: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     guid: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     samaccountname_normalized: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     upn_normalized: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    
+
     # Relationship
     user: Mapped["User"] = relationship("User")
 
 
 class ProjectDirectory(Base):
     """Project metadata and lifecycle state in the catalogue."""
-    
+
     __tablename__ = "project_directory"
-    
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     relative_path: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
-    owner_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
-    public_access: Mapped[str] = mapped_column(String(16), default="none", nullable=False)  # none, viewer, editor
-    state_code: Mapped[str] = mapped_column(String(16), default="ready", nullable=False)  # provisioning, ready, archived, deleting, quarantined, error
+    owner_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    public_access: Mapped[str] = mapped_column(
+        String(16), default="none", nullable=False
+    )  # none, viewer, editor
+    state_code: Mapped[str] = mapped_column(
+        String(16), default="ready", nullable=False
+    )  # provisioning, ready, archived, deleting, quarantined, error
     project_schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     title: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    
+
     # Relationship
     owner: Mapped["User"] = relationship("User")
 
 
 class SystemLease(Base):
     """Fenced system-wide lease for maintenance and backup operations."""
-    
+
     __tablename__ = "system_leases"
-    
+
     lease_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     holder_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     acquired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -193,13 +204,16 @@ class SystemLease(Base):
 
 class ProjectACL(Base):
     """Per-project access control entry mapping users to roles."""
-    
+
     __tablename__ = "project_acl"
-    
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("project_directory.id", ondelete="CASCADE"), nullable=False)
-    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("project_directory.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
     role: Mapped[str] = mapped_column(String(16), nullable=False)  # viewer, editor, deny
     granted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-

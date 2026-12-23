@@ -1,21 +1,21 @@
 """Unit tests for DirectoryClient with ldap3 MOCK."""
 
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import Mock, MagicMock, patch, PropertyMock
-import ssl
+from ldap3.core.exceptions import LDAPSocketOpenError
 
 from litfoundry.directory.client import (
+    DirectoryBindError,
     DirectoryClient,
     DirectoryConnectionError,
     DirectorySearchError,
-    DirectoryBindError,
 )
-from ldap3.core.exceptions import LDAPBindError, LDAPSocketOpenError
 
 
 @pytest.fixture
 def valid_config():
-    """Valid directory client configuration."""
+    """Provide a valid directory client configuration."""
     return {
         "domain_controllers": ["dc1.example.com", "dc2.example.com"],
         "base_dn": "dc=example,dc=com",
@@ -29,9 +29,11 @@ def valid_config():
 @pytest.fixture
 def client_with_mocks(valid_config):
     """Create a DirectoryClient with all ldap3 components mocked."""
-    with patch("litfoundry.directory.client.Server"), \
-         patch("litfoundry.directory.client.ServerPool"), \
-         patch("litfoundry.directory.client.Tls"):
+    with (
+        patch("litfoundry.directory.client.Server"),
+        patch("litfoundry.directory.client.ServerPool"),
+        patch("litfoundry.directory.client.Tls"),
+    ):
         return DirectoryClient(**valid_config)
 
 
@@ -40,9 +42,11 @@ class TestDirectoryClientInitialization:
 
     def test_init_with_ldaps(self, valid_config):
         """Test initialization with LDAPS mode."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"):
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+        ):
             client = DirectoryClient(**valid_config)
             assert client.tls_mode == "ldaps"
             assert client.base_dn == "dc=example,dc=com"
@@ -50,9 +54,11 @@ class TestDirectoryClientInitialization:
     def test_init_with_starttls(self, valid_config):
         """Test initialization with StartTLS mode."""
         valid_config["tls_mode"] = "starttls"
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"):
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+        ):
             client = DirectoryClient(**valid_config)
             assert client.tls_mode == "starttls"
 
@@ -70,9 +76,11 @@ class TestDirectoryClientInitialization:
 
     def test_init_tls_configuration_error(self, valid_config):
         """Test initialization with invalid CA bundle raises error."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls", side_effect=Exception("Bad CA")):
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls", side_effect=Exception("Bad CA")),
+        ):
             with pytest.raises(DirectoryConnectionError, match="Failed to configure TLS"):
                 DirectoryClient(**valid_config)
 
@@ -84,22 +92,27 @@ class TestDirectoryClientSearch:
         """Test successful search operation."""
         mock_entry = MagicMock()
         mock_entry.entry_dn = "CN=jdoe,CN=Users,DC=example,DC=com"
-        mock_entry.__contains__ = lambda self, key: key in [
-            "sAMAccountName",
-            "objectSid",
-        ]
+        mock_entry.__contains__ = lambda self, key: (
+            key
+            in [
+                "sAMAccountName",
+                "objectSid",
+            ]
+        )
         mock_entry.__getitem__ = lambda self, key: (
             MagicMock(value="jdoe")
             if key == "sAMAccountName"
             else MagicMock(value="S-1-5-21-123456789")
         )
 
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn.entries = [mock_entry]
             mock_conn.result = {"result": 0, "description": "success"}
@@ -118,12 +131,14 @@ class TestDirectoryClientSearch:
 
     def test_connect_and_search_no_results(self, valid_config):
         """Test search with no results."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn.entries = []
             mock_conn_class.return_value = mock_conn
@@ -142,12 +157,14 @@ class TestDirectoryClientSearch:
         mock_entry1 = MagicMock(entry_dn="CN=jdoe1,CN=Users,DC=example,DC=com")
         mock_entry2 = MagicMock(entry_dn="CN=jdoe2,CN=Users,DC=example,DC=com")
 
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn.entries = [mock_entry1, mock_entry2]
             mock_conn_class.return_value = mock_conn
@@ -163,12 +180,14 @@ class TestDirectoryClientSearch:
 
     def test_connect_and_search_bind_fails(self, valid_config):
         """Test search when service account bind fails."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn_class.return_value = mock_conn
             mock_conn.bind.return_value = False
@@ -182,13 +201,17 @@ class TestDirectoryClientSearch:
 
     def test_connect_and_search_connection_timeout(self, valid_config):
         """Test search when connection times out."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
-            mock_conn_class.return_value.bind.side_effect = LDAPSocketOpenError("Connection timeout")
+
+            mock_conn_class.return_value.bind.side_effect = LDAPSocketOpenError(
+                "Connection timeout"
+            )
 
             with pytest.raises(DirectoryConnectionError, match="Connection failed"):
                 client.connect_and_search(
@@ -203,12 +226,14 @@ class TestDirectoryClientUserBind:
 
     def test_bind_as_user_success(self, valid_config):
         """Test successful user bind."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn_class.return_value = mock_conn
             mock_conn.bind.return_value = True
@@ -223,11 +248,13 @@ class TestDirectoryClientUserBind:
 
     def test_bind_as_user_empty_password(self, valid_config):
         """Test user bind with empty password raises error."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"):
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             with pytest.raises(DirectoryBindError, match="Empty password"):
                 client.bind_as_user(
                     user_dn="CN=jdoe,CN=Users,DC=example,DC=com",
@@ -236,12 +263,14 @@ class TestDirectoryClientUserBind:
 
     def test_bind_as_user_failed(self, valid_config):
         """Test user bind failure."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn = MagicMock()
             mock_conn_class.return_value = mock_conn
             mock_conn.bind.return_value = False
@@ -254,12 +283,14 @@ class TestDirectoryClientUserBind:
 
     def test_bind_as_user_connection_error(self, valid_config):
         """Test user bind when connection fails."""
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
-            
+
             mock_conn_class.return_value.bind.side_effect = LDAPSocketOpenError(
                 "Connection refused"
             )
@@ -279,7 +310,7 @@ class TestDirectoryClientEscapeFilter:
         # Test common special characters that need escaping
         result = DirectoryClient.escape_filter_value("user*name")
         assert isinstance(result, str)  # Should be escaped string
-        
+
         result = DirectoryClient.escape_filter_value("user(name)")
         assert isinstance(result, str)  # Parentheses should be escaped
 
@@ -303,10 +334,12 @@ class TestDirectoryClientStartTLS:
         mock_entry.__contains__ = lambda self, key: key == "sAMAccountName"
         mock_entry.__getitem__ = lambda self, key: MagicMock(value="jdoe")
 
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
 
             mock_conn = MagicMock()
@@ -332,10 +365,12 @@ class TestDirectoryClientStartTLS:
         """Test user bind when StartTLS fails."""
         valid_config["tls_mode"] = "starttls"
 
-        with patch("litfoundry.directory.client.Server"), \
-             patch("litfoundry.directory.client.ServerPool"), \
-             patch("litfoundry.directory.client.Tls"), \
-             patch("litfoundry.directory.client.Connection") as mock_conn_class:
+        with (
+            patch("litfoundry.directory.client.Server"),
+            patch("litfoundry.directory.client.ServerPool"),
+            patch("litfoundry.directory.client.Tls"),
+            patch("litfoundry.directory.client.Connection") as mock_conn_class,
+        ):
             client = DirectoryClient(**valid_config)
 
             mock_conn = MagicMock()

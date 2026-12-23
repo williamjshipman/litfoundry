@@ -63,14 +63,14 @@ class TestPathContainment:
     def test_reject_symlink_escaping(self):
         """Test that symlinks escaping the root are rejected."""
         import tempfile as tmpmod
-        
+
         # Create two separate temp directories to ensure symlink target is outside
         with tmpmod.TemporaryDirectory() as tmpdir_base:
             base_parent = Path(tmpdir_base)
             # Create data root inside
             base = base_parent / "dataroot"
             base.mkdir()
-            
+
             # Create file outside the data root
             outside = base_parent / "outside.txt"
             outside.write_text("secret")

@@ -9,11 +9,11 @@ from unittest import mock
 import pytest
 
 from litfoundry.filesystem import (
-    apply_permissions,
-    _apply_windows_permissions,
     _apply_posix_permissions,
     _apply_windows_dacl_recursive,
+    _apply_windows_permissions,
     _apply_windows_permissions_icacls_fallback,
+    apply_permissions,
 )
 
 
@@ -67,8 +67,8 @@ class TestPermissionsWindows:
             with mock.patch.dict("sys.modules", {"win32security": None}):
                 with mock.patch(
                     "litfoundry.filesystem._apply_windows_permissions_icacls_fallback"
-                ) as mock_icacls:
-                    with mock.patch.object(fs_module, "_apply_windows_permissions") as mock_apply:
+                ) as _mock_icacls:
+                    with mock.patch.object(fs_module, "_apply_windows_permissions") as _mock_apply:
                         # Call through the platform dispatch
                         try:
                             _apply_windows_permissions(root)

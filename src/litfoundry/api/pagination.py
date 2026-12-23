@@ -1,14 +1,13 @@
 """Pagination and concurrency control helpers for the API."""
 
-import hmac
-import hashlib
-import json
 import base64
-from typing import Any, Optional, TypeVar
+import hashlib
+import hmac
+import json
 from dataclasses import dataclass
+from typing import Any, Optional, TypeVar
 
 from flask import current_app, request
-
 
 T = TypeVar("T")
 
@@ -60,7 +59,7 @@ def sign_cursor(data: dict) -> str:
     secret = current_app.config.get("SECRET_KEY")
     if not secret:
         raise ValueError("SECRET_KEY not configured")
-    
+
     # Ensure secret is bytes
     if isinstance(secret, str):
         secret = secret.encode()
@@ -129,13 +128,14 @@ def check_if_match(required_revision: int) -> bool:
 
 def check_if_match_conflict(required_revision: int, current_revision: int) -> dict | None:
     """Check If-Match header and return conflict error dict if stale. None = OK.
-    
+
     Args:
         required_revision: The revision the client thinks the resource has (from If-Match)
         current_revision: The actual current revision on the server
-    
+
     Returns:
         Conflict error dict if they don't match, None if OK.
+
     """
     if required_revision != current_revision:
         # Return conflict with current revision

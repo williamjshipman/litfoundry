@@ -1,18 +1,20 @@
 """Tests for JobQueue implementation."""
 
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
-import time
 
 import pytest
 from sqlalchemy import text
 
 from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
 from litfoundry.jobs import (
-    JobQueue, JobStatus, JobProgress, JobResult, JobContext,
-    RetryableError, NonRetryableError, JobCancelled
+    JobCancelled,
+    JobContext,
+    JobQueue,
+    JobStatus,
 )
 
 
@@ -43,15 +45,15 @@ def queue(engine):
 def setup_users(engine):
     """Create test users in the database."""
     now = datetime.now(timezone.utc)
-    
+
     with engine.begin() as conn:
         # Create users table
         user_id = str(uuid4())
         conn.execute(
             text(
                 """
-                INSERT INTO users (id, account_type, username, username_normalized, 
-                                   password_hash, must_change_password, role, active, 
+                INSERT INTO users (id, account_type, username, username_normalized,
+                                   password_hash, must_change_password, role, active,
                                    session_version, created_at, updated_at)
                 VALUES (:id, :account_type, :username, :username_normalized,
                         :password_hash, :must_change_password, :role, :active,
@@ -72,7 +74,7 @@ def setup_users(engine):
                 "updated_at": now,
             },
         )
-    
+
     return user_id
 
 
@@ -83,9 +85,9 @@ class TestJobQueueEnqueue:
         """Test that enqueue creates a new job."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id, priority=50)
-        
+
         assert job_id is not None
-        
+
         # Verify job exists in database
         job = queue.get_job(job_id)
         assert job is not None
@@ -96,45 +98,38 @@ class TestJobQueueEnqueue:
     def test_enqueue_with_idempotency_returns_existing_job(self, queue, setup_users):
         """Test that idempotency keys return existing jobs."""
         user_id = setup_users
-        
+
         # First enqueue
-        job_id_1 = queue.enqueue(
-            "test_job", user_id, idempotency_key="test-key-1"
-        )
-        
+        job_id_1 = queue.enqueue("test_job", user_id, idempotency_key="test-key-1")
+
         # Second enqueue with same key
-        job_id_2 = queue.enqueue(
-            "test_job", user_id, idempotency_key="test-key-1"
-        )
-        
+        job_id_2 = queue.enqueue("test_job", user_id, idempotency_key="test-key-1")
+
         # Should return the same job
         assert job_id_1 == job_id_2
 
     def test_enqueue_with_different_idempotency_creates_new_job(self, queue, setup_users):
         """Test that different idempotency keys create different jobs."""
         user_id = setup_users
-        
-        job_id_1 = queue.enqueue(
-            "test_job", user_id, idempotency_key="test-key-1"
-        )
-        job_id_2 = queue.enqueue(
-            "test_job", user_id, idempotency_key="test-key-2"
-        )
-        
+
+        job_id_1 = queue.enqueue("test_job", user_id, idempotency_key="test-key-1")
+        job_id_2 = queue.enqueue("test_job", user_id, idempotency_key="test-key-2")
+
         assert job_id_1 != job_id_2
 
     def test_enqueue_with_project(self, queue, setup_users, engine):
         """Test enqueueing a job with a project."""
         user_id = setup_users
         project_id = str(uuid4())
-        
+
         # Create project in database
         now = datetime.now(timezone.utc)
         with engine.begin() as conn:
             conn.execute(
                 text(
                     """
-                    INSERT INTO project_directory (id, relative_path, owner_user_id, created_at, updated_at)
+                    INSERT INTO project_directory (id, relative_path, owner_user_id,
+                        created_at, updated_at)
                     VALUES (:id, :path, :owner, :created_at, :updated_at)
                     """
                 ),
@@ -146,9 +141,9 @@ class TestJobQueueEnqueue:
                     "updated_at": now,
                 },
             )
-        
+
         job_id = queue.enqueue("merge", user_id, project_id=project_id)
-        
+
         job = queue.get_job(job_id)
         assert job.project_id == project_id
 
@@ -160,9 +155,9 @@ class TestJobQueueClaiming:
         """Test that claim returns a queued job."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
-        
+
         claimed = queue.claim()
-        
+
         assert claimed is not None
         assert claimed.id == job_id
         assert claimed.status == JobStatus.RUNNING
@@ -177,26 +172,26 @@ class TestJobQueueClaiming:
         """Test that claiming is atomic (only one worker gets a job)."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
-        
+
         # First worker claims
         claimed_1 = queue.claim()
         assert claimed_1 is not None
         assert claimed_1.id == job_id
-        
+
         # Second worker tries to claim same job
         queue2 = JobQueue(queue.catalog_engine, worker_id="test-worker-2")
         claimed_2 = queue2.claim()
-        
+
         # Should not get the same job
         assert claimed_2 is None
 
     def test_claim_respects_not_before(self, queue, setup_users, engine):
         """Test that claim doesn't return jobs with not_before in the future."""
         user_id = setup_users
-        
+
         # Enqueue a job with not_before in the future
         future_time = datetime.now(timezone.utc) + timedelta(hours=1)
-        
+
         with engine.begin() as conn:
             job_id = str(uuid4())
             conn.execute(
@@ -225,7 +220,7 @@ class TestJobQueueClaiming:
                     "updated_at": datetime.now(timezone.utc),
                 },
             )
-        
+
         # Should not claim this job
         claimed = queue.claim()
         assert claimed is None
@@ -233,13 +228,13 @@ class TestJobQueueClaiming:
     def test_claim_respects_priority(self, queue, setup_users):
         """Test that claim returns highest priority jobs first."""
         user_id = setup_users
-        
+
         # Enqueue low priority job
-        low_id = queue.enqueue("test_job", user_id, priority=10)
-        
+        _low_id = queue.enqueue("test_job", user_id, priority=10)
+
         # Enqueue high priority job
         high_id = queue.enqueue("test_job", user_id, priority=90)
-        
+
         # Should claim high priority first
         claimed = queue.claim()
         assert claimed.id == high_id
@@ -252,14 +247,14 @@ class TestJobQueueLeaseRenewal:
         """Test that renewing a lease extends its expiry."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
-        
+
         claimed = queue.claim()
         original_expiry = claimed.lease_expires_at
-        
+
         # Wait a bit and renew
         time.sleep(0.1)
         queue._renew_lease(job_id, queue.worker_id)
-        
+
         # Check renewed job
         job = queue.get_job(job_id)
         assert job.lease_expires_at > original_expiry
@@ -272,12 +267,12 @@ class TestJobQueueReclaim:
         """Test that expired leases are reclaimed and moved back to queued."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id, max_attempts=3)
-        
+
         # Claim the job
         claimed = queue.claim()
         assert claimed.status == JobStatus.RUNNING
         original_attempt = claimed.attempt
-        
+
         # Manually expire the lease
         now = datetime.now(timezone.utc)
         with engine.begin() as conn:
@@ -293,12 +288,12 @@ class TestJobQueueReclaim:
                     "id": job_id,
                 },
             )
-        
+
         # Now claim again with a different worker
         # The second worker's claim() will reclaim the expired lease first
         queue2 = JobQueue(queue.catalog_engine, worker_id="test-worker-2")
         reclaimed = queue2.claim()
-        
+
         # The reclaimed job should be the same job but with incremented attempt
         # and owned by the new worker
         assert reclaimed is not None
@@ -311,10 +306,10 @@ class TestJobQueueReclaim:
         """Test that expired leases at max attempts are marked failed."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id, max_attempts=1)
-        
+
         # Claim the job
         queue.claim()
-        
+
         # Manually expire the lease
         now = datetime.now(timezone.utc)
         with engine.begin() as conn:
@@ -330,11 +325,11 @@ class TestJobQueueReclaim:
                     "id": job_id,
                 },
             )
-        
+
         # Trigger reclaim
         queue2 = JobQueue(queue.catalog_engine, worker_id="test-worker-2")
         queue2.claim()
-        
+
         # Should be marked failed
         job = queue.get_job(job_id)
         assert job.status == JobStatus.FAILED
@@ -348,9 +343,9 @@ class TestJobQueueCancellation:
         """Test cancelling a queued job moves it to cancelled."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
-        
+
         success = queue.cancel_job(job_id)
-        
+
         assert success is True
         job = queue.get_job(job_id)
         assert job.status == JobStatus.CANCELLED
@@ -360,9 +355,9 @@ class TestJobQueueCancellation:
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
         queue.claim()
-        
+
         success = queue.cancel_job(job_id)
-        
+
         assert success is True
         job = queue.get_job(job_id)
         assert job.status == JobStatus.CANCELLING
@@ -371,10 +366,10 @@ class TestJobQueueCancellation:
         """Test that cancelling twice is idempotent."""
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
-        
+
         success1 = queue.cancel_job(job_id)
         assert success1 is True
-        
+
         success2 = queue.cancel_job(job_id)
         assert success2 is False  # Already in terminal state
 
@@ -383,13 +378,14 @@ class TestJobQueueCancellation:
         user_id = setup_users
         job_id = queue.enqueue("test_job", user_id)
         claimed = queue.claim()
-        
+
         # Create a mock context
-        with queue.catalog_engine.begin() as conn:
+        with queue.catalog_engine.begin() as _conn:
             from sqlalchemy.orm import Session
+
             session = Session(bind=queue.catalog_engine)
             temp_dir = Path(tempfile.gettempdir())
-            
+
             ctx = JobContext(
                 job=claimed,
                 session=session,
@@ -397,12 +393,12 @@ class TestJobQueueCancellation:
                 queue=queue,
                 worker_id=queue.worker_id,
             )
-            
+
             # Cancel the job
             queue.cancel_job(job_id)
-            
+
             # Checkpoint should raise
             with pytest.raises(JobCancelled):
                 ctx.checkpoint()
-            
+
             session.close()

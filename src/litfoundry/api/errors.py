@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from flask import current_app, jsonify, request, Response
+from flask import Response, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ class ApiError(Exception):
         message: str,
         details: Optional[dict[str, Any]] = None,
     ):
+        """Initialize an API error with its code, status, message and optional details."""
         self.code = code
         self.status = status
         self.message = message
@@ -75,21 +76,21 @@ def handle_api_error(error: ApiError) -> Response:
     response = jsonify(error.to_dict(request_id))
     response.status_code = error.status
     response.headers["X-Request-ID"] = request_id
-    
+
     # Add Retry-After header for throttled responses
     if error.code == "AUTH_THROTTLED" and error.details.get("retry_after_seconds"):
         response.headers["Retry-After"] = str(error.details["retry_after_seconds"])
-    
+
     return response
 
 
 def handle_unexpected_exception(error: Exception) -> Response:
     """Handle unexpected exceptions as INTERNAL_ERROR."""
     request_id = get_or_create_request_id()
-    
+
     # Log the full exception for debugging
     logger.exception("Unexpected exception: %s", str(error), extra={"request_id": request_id})
-    
+
     # Return generic error to client (no stack trace, no details)
     api_error = ApiError(
         code="INTERNAL_ERROR",
@@ -125,7 +126,7 @@ def setup_error_handlers(app):
     @app.errorhandler(400)
     def handle_400(error):
         """Handle 400 Bad Request (validation)."""
-        request_id = get_or_create_request_id()
+        _request_id = get_or_create_request_id()
         api_error = ApiError(
             code="VALIDATION_ERROR",
             status=400,
@@ -136,7 +137,7 @@ def setup_error_handlers(app):
     @app.errorhandler(404)
     def handle_404(error):
         """Handle 404 Not Found."""
-        request_id = get_or_create_request_id()
+        _request_id = get_or_create_request_id()
         api_error = ApiError(
             code="NOT_FOUND",
             status=404,
@@ -147,7 +148,7 @@ def setup_error_handlers(app):
     @app.errorhandler(413)
     def handle_413(error):
         """Handle 413 Payload Too Large."""
-        request_id = get_or_create_request_id()
+        _request_id = get_or_create_request_id()
         api_error = ApiError(
             code="PAYLOAD_TOO_LARGE",
             status=413,

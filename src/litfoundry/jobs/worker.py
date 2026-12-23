@@ -7,12 +7,11 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Callable, Optional
 from uuid import uuid4
 
-from litfoundry.jobs.queue import JobQueue, HEARTBEAT_INTERVAL_SECONDS
+from litfoundry.jobs.queue import HEARTBEAT_INTERVAL_SECONDS, JobQueue
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +26,12 @@ class Worker:
         worker_id: Optional[str] = None,
     ):
         """Initialize a worker.
-        
+
         Args:
             catalog_engine: SQLAlchemy engine for the catalogue database
             data_root: Root directory for project databases
             worker_id: Optional worker ID (auto-generated if not provided)
+
         """
         self.catalog_engine = catalog_engine
         self.data_root = data_root
@@ -47,16 +47,17 @@ class Worker:
         handler: Callable,
     ) -> None:
         """Register a job handler.
-        
+
         Args:
             job_type: Type of job
             handler: Handler callable
+
         """
         self.queue.register_handler(job_type, handler)
 
     def run(self) -> None:
         """Run the worker main loop.
-        
+
         Continuously claims and executes jobs until interrupted.
         Handles graceful shutdown on SIGTERM and SIGINT.
         """
@@ -161,9 +162,7 @@ class Worker:
         with self.catalog_engine.connect() as conn:
             # Find all running jobs owned by this worker
             result = conn.execute(
-                text(
-                    "SELECT id FROM jobs WHERE lease_owner = :owner AND status = 'running'"
-                ),
+                text("SELECT id FROM jobs WHERE lease_owner = :owner AND status = 'running'"),
                 {"owner": self.worker_id},
             )
             job_ids = [row[0] for row in result.fetchall()]
@@ -186,12 +185,13 @@ class Supervisor:
         num_workers: int = 4,
     ):
         """Initialize the supervisor.
-        
+
         Args:
             data_root: Root directory for project databases
             port: Port for the server
             mode: Execution mode (server or workstation)
             num_workers: Number of worker processes to run
+
         """
         self.data_root = data_root
         self.port = port
@@ -203,7 +203,7 @@ class Supervisor:
 
     def run(self) -> None:
         """Run the supervisor main loop.
-        
+
         Manages the server process and worker processes.
         Restarts crashed children with exponential backoff.
         Forwards SIGTERM/SIGINT for graceful shutdown.
@@ -227,9 +227,10 @@ class Supervisor:
             # Main loop: manage child processes
             while self._running:
                 # Ensure server is running
-                if "server" not in self._child_processes or self._child_processes[
-                    "server"
-                ].poll() is not None:
+                if (
+                    "server" not in self._child_processes
+                    or self._child_processes["server"].poll() is not None
+                ):
                     logger.info("Starting server process")
                     try:
                         proc = subprocess.Popen(
@@ -263,9 +264,10 @@ class Supervisor:
                 # Ensure workers are running
                 for i in range(self.num_workers):
                     worker_key = f"worker-{i}"
-                    if worker_key not in self._child_processes or self._child_processes[
-                        worker_key
-                    ].poll() is not None:
+                    if (
+                        worker_key not in self._child_processes
+                        or self._child_processes[worker_key].poll() is not None
+                    ):
                         logger.info(f"Starting worker process {i}")
                         try:
                             proc = subprocess.Popen(

@@ -2,10 +2,7 @@
 
 import os
 import sys
-from pathlib import Path
 from unittest import mock
-
-import pytest
 
 from litfoundry.config import Config
 
@@ -82,9 +79,7 @@ class TestConfigLoading:
 
     def test_unprefixed_variables_ignored(self):
         """Test that non-LITFOUNDRY_ prefixed variables are ignored."""
-        with mock.patch.dict(
-            os.environ, {"PORT": "9000", "LITFOUNDRY_PORT": "8080"}
-        ):
+        with mock.patch.dict(os.environ, {"PORT": "9000", "LITFOUNDRY_PORT": "8080"}):
             config = Config.load_from_env()
             # Should load LITFOUNDRY_PORT, ignore PORT
             assert config.LITFOUNDRY_PORT == 8080

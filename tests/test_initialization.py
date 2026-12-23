@@ -4,8 +4,6 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-import pytest
-
 from litfoundry.initialization import initialize_data_root, reinitialize_data_root
 
 
@@ -55,7 +53,7 @@ class TestDataRootInitialization:
             initialize_data_root(root)
 
             marker = root / ".initialized"
-            initial_mtime = marker.stat().st_mtime
+            _initial_mtime = marker.stat().st_mtime
 
             # Re-initialize (should be no-op)
             initialize_data_root(root)
@@ -98,6 +96,7 @@ class TestDataRootInitialization:
 
             # Verify catalogue database has schema
             import sqlite3
+
             conn = sqlite3.connect(str(root / "catalog.sqlite"))
             try:
                 cursor = conn.cursor()
@@ -109,4 +108,3 @@ class TestDataRootInitialization:
                 assert "system_settings" in tables
             finally:
                 conn.close()
-

@@ -4,7 +4,6 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-import pytest
 from sqlalchemy import text
 
 from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
@@ -81,7 +80,7 @@ class TestCatalogueEngine:
         """Test that Alembic migrations can be run."""
         with tempfile.TemporaryDirectory() as tmpdir:
             catalog_path = Path(tmpdir) / "catalog.sqlite"
-            
+
             try:
                 # This should not raise
                 run_alembic_upgrade(catalog_path, target_revision="head")
@@ -94,7 +93,8 @@ class TestCatalogueEngine:
                 with engine.connect() as conn:
                     result = conn.execute(
                         text(
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+                            ("SELECT name FROM sqlite_master WHERE type='table' AND "
+                             "name='schema_meta'")
                         )
                     )
                     table_exists = result.scalar() is not None
@@ -107,7 +107,7 @@ class TestCatalogueEngine:
         """Test that data persists across connections."""
         with tempfile.TemporaryDirectory() as tmpdir:
             catalog_path = Path(tmpdir) / "catalog.sqlite"
-            
+
             try:
                 # Create engine and run migrations
                 run_alembic_upgrade(catalog_path, target_revision="head")
@@ -122,7 +122,7 @@ class TestCatalogueEngine:
                             VALUES ('test_key', 'test_value', :now)
                             """
                         ),
-                        {"now": datetime.utcnow()}
+                        {"now": datetime.utcnow()},
                     )
 
                 # Second connection: verify data persists
@@ -132,7 +132,7 @@ class TestCatalogueEngine:
                     )
                     value = result.scalar()
                     assert value == "test_value"
-                
+
                 engine.dispose()
             finally:
                 pass
@@ -141,7 +141,7 @@ class TestCatalogueEngine:
         """Test that WAL mode creates a WAL file."""
         with tempfile.TemporaryDirectory() as tmpdir:
             catalog_path = Path(tmpdir) / "catalog.sqlite"
-            
+
             try:
                 run_alembic_upgrade(catalog_path, target_revision="head")
                 engine = create_catalog_engine(catalog_path)
@@ -153,10 +153,9 @@ class TestCatalogueEngine:
                 engine.dispose()
 
                 # Check for WAL file
-                wal_file = Path(str(catalog_path) + "-wal")
+                _wal_file = Path(str(catalog_path) + "-wal")
                 # WAL file may or may not exist depending on checkpoints
                 # Just verify that the db file exists and is valid
                 assert catalog_path.exists()
             finally:
                 pass
-

@@ -126,9 +126,9 @@ class _CaptureRemoteAddrMiddleware:
                 headers = [("Content-Type", "text/html; charset=utf-8")]
                 start_response(status, headers)
                 error_msg = (
-                    f"Untrusted proxy IP: {original_remote_addr} " f"(not in trusted proxies list)"
+                    f"Untrusted proxy IP: {original_remote_addr} (not in trusted proxies list)"
                 )
-                html = f"<html><body><h1>403 Forbidden</h1>" f"<p>{error_msg}</p></body></html>"
+                html = f"<html><body><h1>403 Forbidden</h1><p>{error_msg}</p></body></html>"
                 return [html.encode("utf-8")]
 
         # Peer is trusted (or no proxy trust configured) - proceed

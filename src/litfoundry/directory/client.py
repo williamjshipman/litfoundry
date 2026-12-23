@@ -1,21 +1,26 @@
 """LDAP directory client with TLS validation and connection pooling."""
 
 import logging
-from typing import Optional, Dict, List, Any
-from datetime import datetime
 import ssl
+from typing import Any, Dict, List, Optional
 
 from ldap3 import (
-    Server, ServerPool, Connection, ALL_ATTRIBUTES,
-    FIRST, NONE, SUBTREE,
+    FIRST,
+    NONE,
+    SUBTREE,
+    Connection,
+    Server,
+    ServerPool,
 )
 from ldap3.core.exceptions import (
-    LDAPException, LDAPSocketOpenError, LDAPBindError,
-    LDAPResponseTimeoutError, LDAPSocketReceiveError,
-    LDAPCommunicationError,
+    LDAPBindError,
+    LDAPException,
+    LDAPResponseTimeoutError,
+    LDAPSocketOpenError,
+    LDAPSocketReceiveError,
 )
-from ldap3.utils.conv import escape_filter_chars
 from ldap3.core.tls import Tls
+from ldap3.utils.conv import escape_filter_chars
 
 logger = logging.getLogger(__name__)
 
@@ -33,16 +38,19 @@ ALLOWED_ATTRIBUTES = [
 
 class DirectoryConnectionError(Exception):
     """Base exception for directory connection failures."""
+
     pass
 
 
 class DirectorySearchError(DirectoryConnectionError):
     """Raised when a search operation fails."""
+
     pass
 
 
 class DirectoryBindError(DirectoryConnectionError):
     """Raised when a bind operation fails."""
+
     pass
 
 
@@ -58,8 +66,7 @@ class DirectoryClient:
         connection_timeout: int = 30,
         read_timeout: int = 30,
     ):
-        """
-        Initialize a directory client.
+        """Initialize a directory client.
 
         Args:
             domain_controllers: List of domain controller hostnames
@@ -71,6 +78,7 @@ class DirectoryClient:
 
         Raises:
             DirectoryConnectionError: If TLS configuration is invalid
+
         """
         if tls_mode not in ("ldaps", "starttls"):
             raise DirectoryConnectionError(
@@ -98,7 +106,7 @@ class DirectoryClient:
                 }
                 if ca_bundle_path:
                     tls_kwargs["ca_certs_file"] = ca_bundle_path
-                
+
                 self.tls_obj = Tls(**tls_kwargs)
             except Exception as e:
                 raise DirectoryConnectionError(f"Failed to configure TLS: {e}")
@@ -131,11 +139,11 @@ class DirectoryClient:
         search_filter: str,
         attributes: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """
-        Connect as service account, execute search, and return result.
+        """Connect as service account, execute search, and return result.
 
         Args:
-            service_account_dn: DN of service account (e.g., "CN=SvcAcct,CN=Users,DC=example,DC=com")
+            service_account_dn: DN of service account
+                (e.g., "CN=SvcAcct,CN=Users,DC=example,DC=com")
             service_account_password: Service account password
             search_filter: LDAP filter (should already have chars escaped)
             attributes: List of attributes to retrieve (defaults to allowlist)
@@ -149,6 +157,7 @@ class DirectoryClient:
             DirectorySearchError: If search fails or no entry found
             DirectoryBindError: If service account bind fails
             DirectoryConnectionError: If connection fails
+
         """
         if attributes is None:
             attributes = ALLOWED_ATTRIBUTES
@@ -189,7 +198,9 @@ class DirectoryClient:
                 raise DirectorySearchError("No entries found matching search filter")
 
             if len(entries) > 1:
-                raise DirectorySearchError(f"Multiple entries found (expected 1, got {len(entries)})")
+                raise DirectorySearchError(
+                    f"Multiple entries found (expected 1, got {len(entries)})"
+                )
 
             entry = entries[0]
 
@@ -202,7 +213,9 @@ class DirectoryClient:
             # Extract attributes (ldap3 Entry objects have direct attribute access)
             for attr in attributes:
                 if attr in entry:
-                    result["attributes"][attr] = entry[attr].value if hasattr(entry[attr], "value") else entry[attr]
+                    result["attributes"][attr] = (
+                        entry[attr].value if hasattr(entry[attr], "value") else entry[attr]
+                    )
 
             conn.unbind()
             return result
@@ -221,8 +234,7 @@ class DirectoryClient:
             raise DirectoryConnectionError(f"Unexpected error: {e}")
 
     def bind_as_user(self, user_dn: str, password: str) -> bool:
-        """
-        Bind as a user to verify credentials.
+        """Bind as a user to verify credentials.
 
         Args:
             user_dn: Distinguished name of user
@@ -234,6 +246,7 @@ class DirectoryClient:
         Raises:
             DirectoryBindError: If bind fails or password is empty
             DirectoryConnectionError: If connection fails
+
         """
         if not password:
             raise DirectoryBindError("Empty password not allowed")
