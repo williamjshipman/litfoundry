@@ -184,7 +184,7 @@ def get_latest_project_schema_version() -> int:
     return max_version
 
 
-def backup_database(db_path: Path, backup_dir: Path, backup_name: str = None) -> Path:
+def backup_database(db_path: Path, backup_dir: Path, backup_name: str | None = None) -> Path:
     """Create a backup copy of a database file.
 
     Args:

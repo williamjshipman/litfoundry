@@ -7,20 +7,32 @@ This module encapsulates the revalidation logic and will be integrated with
 the background job framework (m2-background-jobs) once it is available.
 """
 
+import json
 import logging
 from datetime import datetime, timezone
+from typing import TypedDict
 
 from sqlalchemy import and_
 from sqlalchemy.orm import Session
 
+from litfoundry.auth.ad_provider import ActiveDirectoryProvider
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, User
 from litfoundry.directory import DirectoryClient
-from litfoundry.directory.client import escape_filter_chars
+from litfoundry.directory.client import DirectoryEntryNotFoundError, escape_filter_chars
+from litfoundry.secrets import decrypt_secret
 
 logger = logging.getLogger(__name__)
 
 
-def run_ad_revalidation(db_session: Session) -> dict:
+class RevalidationResult(TypedDict):
+    """Summary of an AD revalidation run."""
+
+    total_users: int
+    revoked_count: int
+    errors: list[str]
+
+
+def run_ad_revalidation(db_session: Session) -> RevalidationResult:
     """Run periodic revalidation of all active AD-bound users.
 
     Checks each user's account state in the directory:
@@ -34,7 +46,7 @@ def run_ad_revalidation(db_session: Session) -> dict:
             - errors: list of error messages
 
     """
-    result = {
+    result: RevalidationResult = {
         "total_users": 0,
         "revoked_count": 0,
         "errors": [],
@@ -47,15 +59,25 @@ def run_ad_revalidation(db_session: Session) -> dict:
             logger.info("AD revalidation: AD not configured or disabled")
             return result
 
-        # Connect to directory as service account
+        if (
+            not ad_config.service_account_username
+            or not ad_config.service_account_password_encrypted
+        ):
+            raise ValueError("AD service account credentials are not configured")
+        service_account_dn = ad_config.service_account_username
+        password = decrypt_secret(ad_config.service_account_password_encrypted)
+        ca_bundle_pem = (
+            decrypt_secret(ad_config.ca_bundle_pem_encrypted)
+            if ad_config.ca_bundle_pem_encrypted
+            else None
+        )
         client = DirectoryClient(
-            domain_name=ad_config.domain_name,
-            domain_controllers=ad_config.domain_controllers,
+            domain_controllers=json.loads(ad_config.domain_controllers_json),
             base_dn=ad_config.base_dn,
             tls_mode=ad_config.tls_mode,
-            ca_bundle_pem=ad_config.ca_bundle_pem,
-            connect_timeout=ad_config.connection_timeout,
-            read_timeout=ad_config.read_timeout,
+            ca_bundle_pem=ca_bundle_pem,
+            connection_timeout=ad_config.connection_timeout_seconds,
+            read_timeout=ad_config.read_timeout_seconds,
         )
 
         try:
@@ -77,17 +99,22 @@ def run_ad_revalidation(db_session: Session) -> dict:
             for user, binding in ad_users:
                 try:
                     # Search for the user in AD
-                    search_filter = (
-                        f"(sAMAccountName={escape_filter_chars(binding.samaccountname_normalized)})"
-                    )
+                    if binding.samaccountname_normalized:
+                        escaped = escape_filter_chars(binding.samaccountname_normalized)
+                        search_filter = f"(sAMAccountName={escaped})"
+                    elif binding.upn_normalized:
+                        escaped = escape_filter_chars(binding.upn_normalized)
+                        search_filter = f"(userPrincipalName={escaped})"
+                    else:
+                        raise ValueError("AD binding is missing a searchable identifier")
 
-                    results = client.connect_and_search(
-                        username=ad_config.service_account_username,
-                        password=ad_config.service_account_password,
-                        search_filter=search_filter,
-                    )
-
-                    if not results:
+                    try:
+                        entry = client.connect_and_search(
+                            service_account_dn=service_account_dn,
+                            service_account_password=password,
+                            search_filter=search_filter,
+                        )
+                    except DirectoryEntryNotFoundError:
                         # User deleted in AD - revoke sessions
                         logger.warning(
                             f"AD user revocation: {user.id} deleted in directory",
@@ -99,11 +126,13 @@ def run_ad_revalidation(db_session: Session) -> dict:
                         continue
 
                     # Get the user object
-                    user_entry = results[0]
+                    user_entry = entry["attributes"]
 
                     # Check SID - if changed, revoke
-                    new_sid = user_entry.get("objectSid")
-                    if new_sid and new_sid != binding.sid:
+                    new_sid = ActiveDirectoryProvider()._extract_sid(user_entry.get("objectSid"))
+                    if new_sid is None:
+                        raise ValueError("AD result is missing a valid SID")
+                    if new_sid != binding.sid:
                         logger.warning(
                             f"AD user revocation: {user.id} SID changed",
                             extra={"user_id": user.id, "reason": "sid_changed"},
@@ -145,8 +174,9 @@ def run_ad_revalidation(db_session: Session) -> dict:
                     continue
 
             # Update last_directory_success_at
-            ad_config.last_directory_success_at = datetime.now(timezone.utc)
-            db_session.add(ad_config)
+            if not result["errors"] and ad_users:
+                ad_config.last_directory_success_at = datetime.now(timezone.utc)
+                db_session.add(ad_config)
             db_session.commit()
 
             logger.info(

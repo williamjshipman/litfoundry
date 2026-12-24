@@ -3,7 +3,7 @@ r"""Active Directory authentication provider."""
 import json
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy.orm import Session
 
@@ -14,6 +14,9 @@ from litfoundry.directory import (
     DirectorySearchError,
 )
 from litfoundry.secrets import decrypt_secret
+
+if TYPE_CHECKING:
+    from litfoundry.catalog import User
 
 
 class ActiveDirectoryProvider:
@@ -30,7 +33,9 @@ class ActiveDirectoryProvider:
         """Return the identity provider name."""
         return "active_directory"
 
-    def verify_credentials(self, identifier: str, password: str, session: Session) -> Optional:
+    def verify_credentials(
+        self, identifier: str, password: str, session: Session
+    ) -> Optional["User"]:
         r"""Verify AD credentials and return the user if valid and provisioned.
 
         Args:
@@ -60,7 +65,12 @@ class ActiveDirectoryProvider:
 
             # Get AD configuration
             config = session.query(DirectoryConfig).filter_by(id=1).first()
-            if not config or not config.enabled:
+            if (
+                not config
+                or not config.enabled
+                or not config.service_account_username
+                or not config.service_account_password_encrypted
+            ):
                 self._pad_timing(start_time)
                 return None
 
@@ -128,8 +138,8 @@ class ActiveDirectoryProvider:
 
             # Now bind as the user to verify their password
             try:
-                result = client.bind_as_user(user_dn, password)
-                if not result:
+                authenticated = client.bind_as_user(user_dn, password)
+                if not authenticated:
                     self._pad_timing(start_time)
                     return None
             except DirectoryBindError:
@@ -206,7 +216,7 @@ class ActiveDirectoryProvider:
 
         return None
 
-    def _convert_binary_sid_to_string(self, binary_sid: bytes) -> str:
+    def _convert_binary_sid_to_string(self, binary_sid: bytes) -> Optional[str]:
         """Convert binary SID to string format.
 
         SID Format (binary):

@@ -300,11 +300,11 @@ def reconcile(data_root: str | None) -> None:
                     continue
 
                 project_id = project_dir.name
-                result = session.execute(
+                project_row = session.execute(
                     text("SELECT id FROM project_directory WHERE id = :id"), {"id": project_id}
                 ).fetchone()
 
-                if not result:
+                if not project_row:
                     click.echo(f"  Removing orphan project folder: {project_id}", err=False)
                     try:
                         # Move to trash instead of deleting

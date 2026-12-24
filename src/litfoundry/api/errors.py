@@ -35,7 +35,7 @@ class ApiError(Exception):
     code: str
     status: int
     message: str
-    details: Optional[dict[str, Any]] = None
+    details: dict[str, Any]
 
     def __init__(
         self,
@@ -53,7 +53,7 @@ class ApiError(Exception):
 
     def to_dict(self, request_id: str) -> dict[str, Any]:
         """Convert to JSON-serializable dict with request_id."""
-        result = {
+        result: dict[str, Any] = {
             "code": self.code,
             "message": self.message,
             "request_id": request_id,
@@ -65,9 +65,11 @@ class ApiError(Exception):
 
 def get_or_create_request_id() -> str:
     """Get or create a unique request ID for this request."""
-    if not hasattr(request, "request_id"):
-        request.request_id = str(uuid.uuid4())
-    return request.request_id
+    request_id = getattr(request, "request_id", None)
+    if not isinstance(request_id, str):
+        request_id = str(uuid.uuid4())
+        setattr(request, "request_id", request_id)
+    return request_id
 
 
 def handle_api_error(error: ApiError) -> Response:
@@ -157,7 +159,7 @@ def setup_error_handlers(app):
         return handle_api_error(api_error)
 
     @app.errorhandler(Exception)
-    def handle_exception(error: Exception) -> Response:
+    def handle_exception(error: Exception) -> Response | HTTPException:
         """Handle unexpected exceptions."""
         # Don't handle HTTPException, let Flask's default handler take it
         if isinstance(error, HTTPException):

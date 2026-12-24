@@ -48,6 +48,10 @@ class DirectorySearchError(DirectoryConnectionError):
     pass
 
 
+class DirectoryEntryNotFoundError(DirectorySearchError):
+    """Raised when a successful search returns no matching entries."""
+
+
 class DirectoryBindError(DirectoryConnectionError):
     """Raised when a bind operation fails."""
 
@@ -65,6 +69,7 @@ class DirectoryClient:
         ca_bundle_path: Optional[str] = None,
         connection_timeout: int = 30,
         read_timeout: int = 30,
+        ca_bundle_pem: Optional[str] = None,
     ):
         """Initialize a directory client.
 
@@ -75,6 +80,7 @@ class DirectoryClient:
             ca_bundle_path: Path to CA certificate bundle (PEM format)
             connection_timeout: Connect timeout in seconds
             read_timeout: Read timeout in seconds
+            ca_bundle_pem: CA certificates in PEM format, held in memory
 
         Raises:
             DirectoryConnectionError: If TLS configuration is invalid
@@ -100,14 +106,12 @@ class DirectoryClient:
         if tls_mode == "ldaps" or tls_mode == "starttls":
             try:
                 # Only include ca_certs_file if it's provided
-                tls_kwargs = {
-                    "validate": ssl.CERT_REQUIRED,
-                    "version": ssl.PROTOCOL_TLSv1_2,
-                }
-                if ca_bundle_path:
-                    tls_kwargs["ca_certs_file"] = ca_bundle_path
-
-                self.tls_obj = Tls(**tls_kwargs)
+                self.tls_obj = Tls(
+                    validate=ssl.CERT_REQUIRED,
+                    version=ssl.PROTOCOL_TLSv1_2,
+                    ca_certs_file=ca_bundle_path,
+                    ca_certs_data=ca_bundle_pem,
+                )
             except Exception as e:
                 raise DirectoryConnectionError(f"Failed to configure TLS: {e}")
 
@@ -130,7 +134,7 @@ class DirectoryClient:
             )
             servers.append(server)
 
-        return ServerPool(servers, active=True, strategy=FIRST)
+        return ServerPool(servers, active=True, pool_strategy=FIRST)
 
     def connect_and_search(
         self,
@@ -162,6 +166,7 @@ class DirectoryClient:
         if attributes is None:
             attributes = ALLOWED_ATTRIBUTES
 
+        conn: Optional[Connection] = None
         try:
             # Create connection
             conn = Connection(
@@ -184,18 +189,26 @@ class DirectoryClient:
                 raise DirectoryBindError("Failed to bind as service account")
 
             # Execute search
-            if not conn.search(
+            found = conn.search(
                 search_base=self.base_dn,
                 search_filter=search_filter,
                 search_scope=SUBTREE,
                 attributes=attributes,
-            ):
+            )
+            if not found:
+                # ldap3 can report False for a successful search returning no entries.
+                if (
+                    isinstance(conn.result, dict)
+                    and conn.result.get("result") == 0
+                    and not conn.entries
+                ):
+                    raise DirectoryEntryNotFoundError("No entries found matching search filter")
                 raise DirectorySearchError(f"Search failed: {conn.result}")
 
             # Get entries
             entries = conn.entries
             if not entries:
-                raise DirectorySearchError("No entries found matching search filter")
+                raise DirectoryEntryNotFoundError("No entries found matching search filter")
 
             if len(entries) > 1:
                 raise DirectorySearchError(
@@ -217,7 +230,6 @@ class DirectoryClient:
                         entry[attr].value if hasattr(entry[attr], "value") else entry[attr]
                     )
 
-            conn.unbind()
             return result
 
         except DirectorySearchError:
@@ -232,6 +244,12 @@ class DirectoryClient:
             raise DirectoryConnectionError(f"Directory operation failed: {e}")
         except Exception as e:
             raise DirectoryConnectionError(f"Unexpected error: {e}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.unbind()
+                except LDAPException:
+                    logger.warning("Failed to release LDAP connection")
 
     def bind_as_user(self, user_dn: str, password: str) -> bool:
         """Bind as a user to verify credentials.
@@ -275,7 +293,7 @@ class DirectoryClient:
             if not result:
                 raise DirectoryBindError("User bind failed")
 
-            return result
+            return bool(result)
 
         except LDAPBindError as e:
             raise DirectoryBindError(f"User bind failed: {e}")

@@ -32,18 +32,18 @@ def create_app(config: dict | None = None) -> Flask:
 
     from litfoundry.catalog import Base, create_catalog_engine
 
-    if "DATA_ROOT" in app.config or "LITFOUNDRY_DATA_ROOT" in app.config:
-        data_root = app.config.get("DATA_ROOT") or app.config.get("LITFOUNDRY_DATA_ROOT")
-        if isinstance(data_root, str):
-            data_root = Path(data_root)
-
-        catalog_path = Path(data_root) / "catalog.sqlite"
+    data_root = app.config.get("DATA_ROOT") or app.config.get("LITFOUNDRY_DATA_ROOT")
+    if data_root is not None:
+        if not isinstance(data_root, (str, Path)):
+            raise TypeError("DATA_ROOT must be a path")
+        data_root_path = Path(data_root)
+        catalog_path = data_root_path / "catalog.sqlite"
         engine = create_catalog_engine(catalog_path)
         Base.metadata.create_all(engine)  # Ensure tables exist
 
         session_factory = sessionmaker(bind=engine)
         app.config["DB_SESSION_FACTORY"] = scoped_session(session_factory)
-        app.config["DATA_ROOT"] = Path(data_root)
+        app.config["DATA_ROOT"] = data_root_path
 
     # Configure JWT
     app.config.setdefault(
@@ -65,9 +65,9 @@ def create_app(config: dict | None = None) -> Flask:
     JWTManager(app)
 
     # Use custom JSON encoder for UUID and datetime serialization
-    from litfoundry.api.serialization import LitFoundryJSONEncoder
+    from litfoundry.api.serialization import LitFoundryJSONProvider
 
-    app.json_encoder_class = LitFoundryJSONEncoder
+    app.json = LitFoundryJSONProvider(app)
 
     # Initialize Flask-Alembic for migrations
     Alembic(app)

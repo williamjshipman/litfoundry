@@ -2,10 +2,18 @@
 
 import math
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 
 from sqlalchemy.orm import Session
 
 from litfoundry.catalog import LoginThrottle
+
+
+class ThrottleResult(TypedDict):
+    """Result of a login throttle check."""
+
+    throttled: bool
+    retry_after_seconds: int | None
 
 
 class ThrottlingPolicy:
@@ -89,8 +97,12 @@ class LoginThrottler:
         return min(backoff, policy.backoff_max_seconds)
 
     def check_throttle(
-        self, session: Session, ip_address: str, identifier: str = None, is_admin: bool = False
-    ) -> dict:
+        self,
+        session: Session,
+        ip_address: str,
+        identifier: str | None = None,
+        is_admin: bool = False,
+    ) -> ThrottleResult:
         """Check if login should be throttled.
 
         Returns a dictionary with:
@@ -108,14 +120,14 @@ class LoginThrottler:
 
         """
         now = datetime.now(timezone.utc)
-        result = {"throttled": False, "retry_after_seconds": None}
+        result: ThrottleResult = {"throttled": False, "retry_after_seconds": None}
 
         # Check IP throttle
         ip_key = f"ip:{ip_address}"
         ip_throttle = session.query(LoginThrottle).filter_by(key=ip_key).first()
 
         ip_attempts = 0
-        ip_backoff = 0
+        ip_backoff = 0.0
 
         if ip_throttle:
             # Ensure expires_at is timezone-aware for comparison
@@ -137,7 +149,7 @@ class LoginThrottler:
             id_throttle = session.query(LoginThrottle).filter_by(key=identifier_key).first()
 
             id_attempts = 0
-            id_backoff = 0
+            id_backoff = 0.0
 
             if id_throttle:
                 # Ensure expires_at is timezone-aware for comparison
@@ -156,7 +168,11 @@ class LoginThrottler:
         return result
 
     def record_attempt(
-        self, session: Session, ip_address: str, identifier: str = None, is_admin: bool = False
+        self,
+        session: Session,
+        ip_address: str,
+        identifier: str | None = None,
+        is_admin: bool = False,
     ) -> None:
         """Record a login attempt.
 

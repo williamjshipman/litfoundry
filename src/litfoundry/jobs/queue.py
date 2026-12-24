@@ -285,7 +285,7 @@ class JobQueue:
                 )
                 existing = result.scalar()
                 if existing:
-                    return existing
+                    return str(existing)
 
             # Insert new job
             conn.execute(
@@ -344,7 +344,7 @@ class JobQueue:
                 text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                 {"running": JobStatus.RUNNING.value},
             )
-            if result.scalar() >= MAX_RUNNING_JOBS_GLOBAL:
+            if int(result.scalar_one()) >= MAX_RUNNING_JOBS_GLOBAL:
                 return None
 
             # Find the next queued job (but don't claim yet if user limit would be exceeded)
@@ -374,7 +374,7 @@ class JobQueue:
                 text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
                 {"user_id": user_id, "running": JobStatus.RUNNING.value},
             )
-            if result.scalar() >= MAX_RUNNING_JOBS_PER_USER:
+            if int(result.scalar_one()) >= MAX_RUNNING_JOBS_PER_USER:
                 return None
 
             # Atomic claim: update the job with our lease
@@ -1076,7 +1076,7 @@ class JobQueue:
         if required_role == "viewer":
             return user_role in ("viewer", "editor")
         elif required_role == "editor":
-            return user_role == "editor"
+            return bool(user_role == "editor")
 
         return False
 
@@ -1174,7 +1174,7 @@ class JobQueue:
                 text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                 {"running": JobStatus.RUNNING.value},
             )
-            global_running = result.scalar()
+            global_running = int(result.scalar_one())
             if global_running >= MAX_RUNNING_JOBS_GLOBAL:
                 logger.warning(
                     f"Global concurrency limit reached ({global_running}/{MAX_RUNNING_JOBS_GLOBAL})"
@@ -1186,7 +1186,7 @@ class JobQueue:
                 text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
                 {"user_id": user_id, "running": JobStatus.RUNNING.value},
             )
-            user_running = result.scalar()
+            user_running = int(result.scalar_one())
             if user_running >= MAX_RUNNING_JOBS_PER_USER:
                 logger.warning(
                     f"User {user_id} concurrency limit reached "
@@ -1219,7 +1219,7 @@ class JobQueue:
                     text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
                     {"running": JobStatus.RUNNING.value},
                 )
-            return result.scalar()
+            return int(result.scalar_one())
 
     @staticmethod
     def _row_to_job(row) -> Job:

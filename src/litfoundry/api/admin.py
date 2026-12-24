@@ -39,10 +39,10 @@ def require_admin():
 def log_audit_event(
     action: str,
     resource_type: str,
-    resource_id: str = None,
-    details: str = None,
+    resource_id: str | None = None,
+    details: str | None = None,
     status: str = "success",
-    error_message: str = None,
+    error_message: str | None = None,
 ):
     """Log an audit event for an admin action."""
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])

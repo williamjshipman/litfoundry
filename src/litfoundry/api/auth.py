@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
-from sqlalchemy.orm import scoped_session
+from sqlalchemy.orm import Session, scoped_session
 
 from litfoundry.api.errors import ApiError
 from litfoundry.auth import LocalProvider, create_user_with_password
@@ -26,7 +26,7 @@ def check_admin_exists(session) -> bool:
     return session.query(User).filter_by(role="admin").first() is not None
 
 
-def get_or_create_auth_settings(session) -> AuthSettings:
+def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> AuthSettings:
     """Get or create the single auth_settings row."""
     settings = session.query(AuthSettings).filter_by(id=1).first()
     if not settings:

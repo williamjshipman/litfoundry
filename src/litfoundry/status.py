@@ -74,7 +74,7 @@ def get_project_schema_versions(data_root: Path) -> dict[str, int]:
         Dict mapping project ID to schema version
 
     """
-    versions = {}
+    versions: dict[str, int] = {}
 
     projects_dir = data_root / "projects"
     if not projects_dir.exists():
@@ -124,7 +124,7 @@ def check_status(data_root: Path) -> dict[str, Any]:
 
     Exits with non-zero status if any critical check fails.
     """
-    checks = {}
+    checks: dict[str, dict[str, str | int]] = {}
     all_healthy = True
 
     # Check 1: Data root exists and is accessible
@@ -275,7 +275,7 @@ def check_status(data_root: Path) -> dict[str, Any]:
         checks["job_queue"] = {"status": "warning", "reason": f"Could not check job queue: {e}"}
 
     # Check 7: Migration status
-    migrations = {}
+    migrations: dict[str, str | int] = {}
     if catalogue_schema_ok:
         try:
             current_version = get_catalogue_schema_version(data_root / "catalog.sqlite")

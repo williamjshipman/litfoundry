@@ -71,7 +71,7 @@ class SecretLeakDetector:
             Empty dict if no leaks found
 
         """
-        leaks_by_file = {}
+        leaks_by_file: dict[str, list[tuple[int, str, str]]] = {}
 
         if not directory.exists():
             return leaks_by_file
@@ -134,12 +134,12 @@ class SecretLeakDetector:
             AssertionError: If any secrets are found
 
         """
-        all_leaks = {}
+        all_leaks: dict[str, list[tuple[int, str, str]]] = {}
 
         # Scan provided directories
         for directory in directories:
-            leaks = self.scan_directory(directory)
-            all_leaks.update(leaks)
+            directory_leaks = self.scan_directory(directory)
+            all_leaks.update(directory_leaks)
 
         # Scan logs
         if logs_dir:
