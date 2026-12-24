@@ -1,11 +1,12 @@
 """Test job types for background jobs."""
 
 import json
+from collections.abc import Callable
 
 from litfoundry.jobs import JobContext, JobProgress, JobResult, JobStatus
 
 
-def create_test_job_handler() -> callable:
+def create_test_job_handler() -> Callable[[JobContext], JobResult]:
     """Create a test job handler.
 
     Returns:

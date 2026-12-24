@@ -1,9 +1,10 @@
 """System-wide lease management for fenced operations."""
 
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, cast
 
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 
@@ -218,4 +219,4 @@ def cleanup_expired_leases(session: Session) -> int:
     )
 
     session.commit()
-    return result.rowcount
+    return cast(CursorResult, result).rowcount

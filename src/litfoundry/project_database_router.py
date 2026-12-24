@@ -20,7 +20,7 @@ class ProjectDatabaseRouter:
 
         """
         self.data_root = Path(data_root)
-        self._engine_cache = {}  # LRU cache of project engines
+        self._engine_cache: dict[str, Engine] = {}  # LRU cache of project engines
         self._max_cached_engines = 10
 
     def _get_cached_engine(self, project_id: str) -> Optional[Engine]:

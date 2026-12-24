@@ -198,8 +198,8 @@ class Supervisor:
         self.mode = mode
         self.num_workers = num_workers
         self._running = False
-        self._child_processes = {}
-        self._restart_backoff = {}  # Track restart backoff per process type
+        self._child_processes: dict[str, subprocess.Popen[str]] = {}
+        self._restart_backoff: dict[str, float] = {}  # Track restart backoff per process type
 
     def run(self) -> None:
         """Run the supervisor main loop.
@@ -313,7 +313,7 @@ class Supervisor:
             if proc and proc.poll() is None:
                 logger.debug(f"Terminating {name} (PID {proc.pid})")
                 try:
-                    if hasattr(os, "killpg"):
+                    if sys.platform != "win32" and hasattr(os, "killpg"):
                         # Unix: kill process group
                         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                     else:

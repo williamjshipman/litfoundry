@@ -1,5 +1,7 @@
 """Background job endpoints."""
 
+from typing import cast
+
 from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import text
@@ -19,7 +21,7 @@ def get_job_queue() -> JobQueue:
         catalog_path = current_app.config["DATA_ROOT"] / "catalog.sqlite"
         engine = create_catalog_engine(catalog_path)
         current_app.config["job_queue"] = JobQueue(engine)
-    return current_app.config["job_queue"]
+    return cast(JobQueue, current_app.config["job_queue"])
 
 
 def get_catalog_engine():
@@ -96,7 +98,7 @@ def user_has_project_access(user_id: str, project_id: str, required_role: str = 
         if required_role == "viewer":
             return user_role in ("viewer", "editor")
         elif required_role == "editor":
-            return user_role == "editor"
+            return bool(user_role == "editor")
 
         return False
 
@@ -164,7 +166,7 @@ def get_job(job_id: str):
 
     job = queue.get_job(job_id)
     if not job:
-        raise NotFound({"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise NotFound("Job not found")
 
     # Check access: requester, project access, or admin
     is_owner = user_id == job.user_id
@@ -175,7 +177,7 @@ def get_job(job_id: str):
         has_project_access = user_has_project_access(user_id, job.project_id, "viewer")
 
     if not (is_owner or is_admin or has_project_access):
-        raise NotFound({"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise NotFound("Job not found")
 
     return jsonify(
         {

@@ -1,11 +1,14 @@
 """Schema version gates for service startup and request processing."""
 
+import json
 from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from werkzeug.exceptions import Conflict, ServiceUnavailable
+from werkzeug.wrappers import Response
 
+from litfoundry.project_migrations import get_latest_project_schema_version
 from litfoundry.status import (
     get_catalogue_schema_version,
     get_expected_catalogue_schema_version,
@@ -17,15 +20,27 @@ class SchemaMismatchError(ServiceUnavailable):
 
     def __init__(self, message: str):
         """Initialize a schema version mismatch error."""
-        super().__init__(response={"detail": "SCHEMA_VERSION_MISMATCH", "error": message}, code=503)
+        super().__init__(
+            response=Response(
+                json.dumps({"detail": "SCHEMA_VERSION_MISMATCH", "error": message}),
+                status=503,
+                mimetype="application/json",
+            )
+        )
 
 
 class ProjectUnavailableError(Conflict):
     """Raised when project cannot be accessed due to state or schema."""
 
-    def __init__(self, detail: str, message: str = None):
+    def __init__(self, detail: str, message: str | None = None):
         """Initialize a project unavailable error."""
-        super().__init__(response={"detail": detail, "error": message or detail}, code=409)
+        super().__init__(
+            response=Response(
+                json.dumps({"detail": detail, "error": message or detail}),
+                status=409,
+                mimetype="application/json",
+            )
+        )
 
 
 def check_catalogue_schema_on_startup(data_root: Path) -> None:
@@ -38,7 +53,7 @@ def check_catalogue_schema_on_startup(data_root: Path) -> None:
         SchemaMismatchError: If catalogue schema is out of sync
 
     """
-    current = get_catalogue_schema_version(data_root)
+    current = get_catalogue_schema_version(data_root / "catalog.sqlite")
     expected = get_expected_catalogue_schema_version()
 
     if current != expected:
@@ -66,7 +81,7 @@ def check_project_schema_before_access(session: Session, project_id: str, data_r
     # Get project from catalogue
     result = session.execute(
         text("""
-            SELECT id, owner_id, state, project_schema_version
+            SELECT id, owner_user_id, state_code, project_schema_version
             FROM project_directory
             WHERE id = :id
         """),
@@ -87,7 +102,7 @@ def check_project_schema_before_access(session: Session, project_id: str, data_r
         )
 
     # Check schema version
-    expected = get_expected_catalogue_schema_version()
+    expected = get_latest_project_schema_version()
     if schema_version != expected:
         raise ProjectUnavailableError(
             detail="PROJECT_SCHEMA_MISMATCH",
@@ -121,7 +136,7 @@ def check_archived_state(session: Session, project_id: str) -> None:
 
     """
     result = session.execute(
-        text("SELECT state FROM project_directory WHERE id = :id"), {"id": project_id}
+        text("SELECT state_code FROM project_directory WHERE id = :id"), {"id": project_id}
     ).first()
 
     if result and result[0] == "archived":

@@ -69,7 +69,8 @@ class ProjectManifest:
 
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
-
+        if not isinstance(manifest, dict):
+            raise ValueError("Project manifest must be a JSON object")
         return manifest
 
     @staticmethod

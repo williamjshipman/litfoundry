@@ -17,7 +17,7 @@ from litfoundry.catalog.models import AuditEvent, ProjectACL, ProjectDirectory, 
 bp = Blueprint("projects", __name__, url_prefix="/api/v1/projects")
 
 # Rate limiting: token bucket per user (30 requests per minute)
-_rate_limit_buckets = {}  # {user_id: {"tokens": float, "last_update": float}}
+_rate_limit_buckets: dict[str, dict[str, float]] = {}
 _RATE_LIMIT_TOKENS = 30
 _RATE_LIMIT_WINDOW_SECONDS = 60
 
@@ -295,7 +295,7 @@ def get_sharing(project_id: str):
         for entry in acl_entries:
             user = db_session.query(User).filter_by(id=entry.user_id).first()
             if user:
-                decision = authorize(user, project_id, db_session)
+                decision = authorize(user, project_id, db_session())
                 effective_perms.append(
                     {
                         "user_id": user.id,
@@ -349,7 +349,7 @@ def update_sharing(project_id: str):
         if not user:
             raise ApiError(code="UNAUTHORIZED", status=401, message="User not found")
 
-        decision = authorize(user, project_id, db_session)
+        decision = authorize(user, project_id, db_session())
         if decision.level not in [AccessLevel.OWNER, AccessLevel.ADMIN]:
             raise ApiError(
                 code="FORBIDDEN", status=403, message="Only owner and admin can update sharing"
@@ -623,7 +623,7 @@ def quarantine_project(project_id: str):
     try:
         # Check admin status
         user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or not user.is_admin:
+        if not user or user.role != "admin" or not user.active:
             raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
 
         # Check project exists
@@ -637,7 +637,7 @@ def quarantine_project(project_id: str):
             raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
 
         # Quarantine
-        project.state = "quarantined"
+        project.state_code = "quarantined"
         project.updated_at = datetime.now(timezone.utc)
 
         # Record audit event
@@ -668,7 +668,7 @@ def release_project(project_id: str):
     try:
         # Check admin status
         user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or not user.is_admin:
+        if not user or user.role != "admin" or not user.active:
             raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
 
         # Check project exists
@@ -682,7 +682,7 @@ def release_project(project_id: str):
             raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
 
         # Release
-        project.state = "ready"
+        project.state_code = "ready"
         project.updated_at = datetime.now(timezone.utc)
 
         # Record audit event
@@ -713,7 +713,7 @@ def admin_transfer_project(project_id: str):
     try:
         # Check admin status
         user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or not user.is_admin:
+        if not user or user.role != "admin" or not user.active:
             raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
 
         data = request.get_json() or {}
@@ -738,7 +738,7 @@ def admin_transfer_project(project_id: str):
             raise ApiError(code="VALIDATION_ERROR", status=400, message="New owner does not exist")
 
         # Transfer
-        project.owner_id = new_owner_id
+        project.owner_user_id = new_owner_id
         project.updated_at = datetime.now(timezone.utc)
 
         # Record audit event
@@ -771,7 +771,7 @@ def transfer_all_user_projects():
     try:
         # Check admin status
         user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or not user.is_admin:
+        if not user or user.role != "admin" or not user.active:
             raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
 
         data = request.get_json() or {}

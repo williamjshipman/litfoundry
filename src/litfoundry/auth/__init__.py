@@ -172,7 +172,7 @@ class LocalProvider(IdentityProvider):
         session.add(user)
 
 
-def get_password_hasher():
+def get_password_hasher() -> argon2.PasswordHasher:
     """Return the configured Argon2id password hasher.
 
     This allows external code to hash passwords with the same parameters.

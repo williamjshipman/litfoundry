@@ -96,7 +96,8 @@ def verify_cursor(cursor: str) -> Optional[dict]:
         if not hmac.compare_digest(signature, expected_sig):
             return None
 
-        return json.loads(payload)
+        decoded = json.loads(payload)
+        return decoded if isinstance(decoded, dict) else None
     except Exception:
         return None
 

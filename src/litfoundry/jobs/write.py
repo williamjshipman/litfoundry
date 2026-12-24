@@ -76,7 +76,7 @@ class WriteCoordinator:
 
         """
         self.catalog_engine = catalog_engine
-        self._barrier_cache: Dict[str, Any] = {}
+        self._barrier_cache: Dict[str, Dict[str, Any]] = {}
         self._barrier_cache_time = 0.0
 
     def _get_barrier_state(self) -> Dict[str, Any]:
@@ -315,7 +315,7 @@ class WriteCoordinator:
                 """),
                 {"project_id": project_id},
             )
-            if result.scalar() > 0:
+            if int(result.scalar_one()) > 0:
                 raise RuntimeError("PROJECT_BUSY")
 
             # Check for running records jobs with overlapping work IDs
@@ -331,7 +331,7 @@ class WriteCoordinator:
                 """),
                 params,
             )
-            if result.scalar() > 0:
+            if int(result.scalar_one()) > 0:
                 raise RuntimeError("RECORD_LOCKED")
 
     def _check_project_busy(self, project_id: str) -> None:
@@ -352,7 +352,7 @@ class WriteCoordinator:
                 """),
                 {"project_id": project_id},
             )
-            if result.scalar() > 0:
+            if int(result.scalar_one()) > 0:
                 raise RuntimeError("PROJECT_BUSY")
 
     def acquire_system_lease(
@@ -396,7 +396,7 @@ class WriteCoordinator:
                     raise RuntimeError(f"Lease {name} held by {existing_owner}")
 
                 # Lease expired - reclaim with higher fencing token
-                new_token = fencing_token + 1
+                new_token = int(fencing_token) + 1
                 conn.execute(
                     text("""
                         UPDATE system_leases
