@@ -6,13 +6,14 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from flask_jwt_extended import create_access_token
+from flask_jwt_extended import create_access_token, get_csrf_token
 from sqlalchemy.orm import sessionmaker
 
 from litfoundry.app import create_app
 from litfoundry.catalog import User, create_catalog_engine, run_alembic_upgrade
 from litfoundry.jobs.queue import JobQueue
 from litfoundry.jobs.types import JobStatus
+from tests.conftest import create_test_project
 
 
 class TestJobAPI:
@@ -28,12 +29,6 @@ class TestJobAPI:
         catalog_path = data_root / "catalog.sqlite"
         run_alembic_upgrade(catalog_path, target_revision="head")
         engine = create_catalog_engine(catalog_path)
-
-        # Disable foreign key constraints for testing
-        with engine.begin() as conn:
-            from sqlalchemy import text
-
-            conn.execute(text("PRAGMA foreign_keys = OFF"))
 
         # Create app
         app = create_app(
@@ -92,7 +87,7 @@ class TestJobAPI:
         # Create user and job
         user_id = self.create_test_user(engine, "testuser")
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -102,11 +97,12 @@ class TestJobAPI:
         # Create JWT token
         with app.app_context():
             access_token = create_access_token(identity=user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
         # GET the job
-        response = client.get(
-            f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.get(f"/api/v1/jobs/{job_id}", headers=headers)
 
         assert response.status_code == 200
         data = response.get_json()
@@ -124,7 +120,7 @@ class TestJobAPI:
 
         # Create job for first user
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -134,10 +130,11 @@ class TestJobAPI:
         # Try to access with other user
         with app.app_context():
             access_token = create_access_token(identity=other_user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.get(
-            f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.get(f"/api/v1/jobs/{job_id}", headers=headers)
 
         assert response.status_code == 404
 
@@ -150,7 +147,7 @@ class TestJobAPI:
         admin_id = self.create_test_user(engine, "admin", role="admin")
 
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -160,10 +157,11 @@ class TestJobAPI:
         # GET as admin
         with app.app_context():
             access_token = create_access_token(identity=admin_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.get(
-            f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.get(f"/api/v1/jobs/{job_id}", headers=headers)
 
         assert response.status_code == 200
         data = response.get_json()
@@ -176,7 +174,7 @@ class TestJobAPI:
         # Create user and jobs
         user_id = self.create_test_user(engine, "testuser")
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
 
         job_ids = []
         for i in range(3):
@@ -190,8 +188,11 @@ class TestJobAPI:
         # List jobs
         with app.app_context():
             access_token = create_access_token(identity=user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.get("/api/v1/jobs", headers={"Authorization": f"Bearer {access_token}"})
+        response = client.get("/api/v1/jobs", headers=headers)
 
         assert response.status_code == 200
         data = response.get_json()
@@ -210,7 +211,7 @@ class TestJobAPI:
 
         # Create jobs from both users
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id1)
 
         for user_id in [user_id1, user_id2]:
             for i in range(2):
@@ -223,8 +224,11 @@ class TestJobAPI:
         # List as admin
         with app.app_context():
             access_token = create_access_token(identity=admin_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.get("/api/v1/jobs", headers={"Authorization": f"Bearer {access_token}"})
+        response = client.get("/api/v1/jobs", headers=headers)
 
         assert response.status_code == 200
         data = response.get_json()
@@ -237,7 +241,7 @@ class TestJobAPI:
         # Create user and job
         user_id = self.create_test_user(engine, "testuser")
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -247,10 +251,11 @@ class TestJobAPI:
         # Cancel job
         with app.app_context():
             access_token = create_access_token(identity=user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
         assert response.status_code == 202
         data = response.get_json()
@@ -268,7 +273,7 @@ class TestJobAPI:
         # Create user and job
         user_id = self.create_test_user(engine, "testuser")
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -283,10 +288,11 @@ class TestJobAPI:
         # Cancel job
         with app.app_context():
             access_token = create_access_token(identity=user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
         assert response.status_code == 202
         data = response.get_json()
@@ -304,7 +310,7 @@ class TestJobAPI:
         # Create user and job
         user_id = self.create_test_user(engine, "testuser")
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -313,14 +319,13 @@ class TestJobAPI:
 
         with app.app_context():
             access_token = create_access_token(identity=user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
         # Cancel twice
-        response1 = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
-        response2 = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response1 = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
+        response2 = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
         assert response1.status_code == 202
         assert response2.status_code == 202
@@ -339,7 +344,7 @@ class TestJobAPI:
 
         # Create job for first user
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -349,12 +354,36 @@ class TestJobAPI:
         # Try to cancel as other user
         with app.app_context():
             access_token = create_access_token(identity=other_user_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
         assert response.status_code == 403
+
+    def test_cancel_requires_csrf_and_active_user(self, app_and_client):
+        """Cancellation checks the CSRF token and current account state."""
+        from sqlalchemy import text
+
+        app, client, engine, _tmpdir = app_and_client
+        user_id = self.create_test_user(engine, "testuser")
+        queue = JobQueue(engine, "test-worker")
+        job_id = queue.enqueue(
+            user_id=user_id, project_id=create_test_project(engine, user_id), job_type="test_job"
+        )
+        with app.app_context():
+            token = create_access_token(identity=user_id)
+            csrf = get_csrf_token(token)
+        client.set_cookie("access_token_cookie", token)
+        url = f"/api/v1/jobs/{job_id}/cancel"
+        assert client.post(url, headers={"Origin": "http://localhost"}).status_code in (401, 403)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE users SET active = 0 WHERE id = :id"), {"id": user_id})
+        response = client.post(url, headers={"Origin": "http://localhost", "X-CSRF-TOKEN": csrf})
+        assert response.status_code == 403
+        assert response.get_json()["code"] == "FORBIDDEN"
+        assert queue.get_job(job_id).status == JobStatus.QUEUED
 
     def test_cancel_job_allowed_for_admin(self, app_and_client):
         """Test POST /api/v1/jobs/{job_id}/cancel is allowed for admin."""
@@ -366,7 +395,7 @@ class TestJobAPI:
 
         # Create job for user
         queue = JobQueue(engine, "test-worker")
-        project_id = str(uuid4())
+        project_id = create_test_project(engine, user_id)
         job_id = queue.enqueue(
             user_id=user_id,
             project_id=project_id,
@@ -376,10 +405,11 @@ class TestJobAPI:
         # Cancel as admin
         with app.app_context():
             access_token = create_access_token(identity=admin_id)
+            csrf_token = get_csrf_token(access_token)
+        client.set_cookie("access_token_cookie", access_token)
+        headers = {"X-CSRF-TOKEN": csrf_token, "Origin": "http://localhost"}
 
-        response = client.post(
-            f"/api/v1/jobs/{job_id}/cancel", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
         assert response.status_code == 202
         assert response.get_json()["status"] == JobStatus.CANCELLED.value

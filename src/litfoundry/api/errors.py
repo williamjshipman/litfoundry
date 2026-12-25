@@ -63,6 +63,15 @@ class ApiError(Exception):
         return result
 
 
+def catalogue_unavailable_error() -> ApiError:
+    """Return the standard error when the catalogue has not been initialized."""
+    return ApiError(
+        code="MAINTENANCE_IN_PROGRESS",
+        status=503,
+        message="Catalogue database is not initialized. Run 'litfoundry init' first.",
+    )
+
+
 def get_or_create_request_id() -> str:
     """Get or create a unique request ID for this request."""
     request_id = getattr(request, "request_id", None)

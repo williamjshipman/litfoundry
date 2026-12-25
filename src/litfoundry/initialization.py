@@ -50,9 +50,6 @@ def initialize_data_root(root: Path, recreate: bool = False) -> None:
     # Create catalogue database at latest revision
     catalog_path = root / "catalog.sqlite"
     if not catalog_path.exists():
-        # Create engine with proper configuration
-        engine = create_catalog_engine(catalog_path)
-
         # Run Alembic upgrade to baseline
         try:
             run_alembic_upgrade(catalog_path, target_revision="head")
@@ -60,6 +57,7 @@ def initialize_data_root(root: Path, recreate: bool = False) -> None:
             raise OSError(f"Failed to initialize catalogue: {e}") from e
 
     # Generate initial bootstrap token and write to file
+    engine = create_catalog_engine(catalog_path)
     try:
         from datetime import datetime, timezone
 
@@ -81,15 +79,13 @@ def initialize_data_root(root: Path, recreate: bool = False) -> None:
 
         # Store in database
         session_factory = sessionmaker(bind=engine)
-        session = session_factory()
-        boot_token = BootstrapToken(
-            token_hash=token_hash,
-            expires_at=expires_at,
-            consumed_at=None,
-        )
-        session.add(boot_token)
-        session.commit()
-        session.close()
+        with session_factory.begin() as session:
+            boot_token = BootstrapToken(
+                token_hash=token_hash,
+                expires_at=expires_at,
+                consumed_at=None,
+            )
+            session.add(boot_token)
 
         # Write to file
         write_bootstrap_token_file(root, token)
@@ -105,6 +101,8 @@ def initialize_data_root(root: Path, recreate: bool = False) -> None:
     except Exception as e:
         # Don't fail initialization if token generation fails
         print(f"Warning: Could not generate bootstrap token: {e}", file=sys.stderr)
+    finally:
+        engine.dispose()
 
     # Mark initialization complete (touch a marker file)
     (root / ".initialized").touch()

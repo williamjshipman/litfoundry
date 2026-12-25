@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from litfoundry.catalog import User, create_catalog_engine, run_alembic_upgrade
 from litfoundry.jobs.queue import MAX_RUNNING_JOBS_GLOBAL, MAX_RUNNING_JOBS_PER_USER, JobQueue
 from litfoundry.jobs.types import JobStatus
+from tests.conftest import create_test_project
 
 
 def setup_test_db():
@@ -21,10 +22,6 @@ def setup_test_db():
     # Run migrations
     run_alembic_upgrade(catalog_path, target_revision="head")
     engine = create_catalog_engine(catalog_path)
-
-    # Disable foreign key constraints for testing
-    with engine.begin() as conn:
-        conn.execute(text("PRAGMA foreign_keys = OFF"))
 
     return tmpdir, catalog_path, engine
 
@@ -64,7 +61,7 @@ class TestConcurrencyLimits:
         try:
             queue = JobQueue(engine, "test-worker")
             user_id = create_test_user(engine, "testuser1")
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue MAX_RUNNING_JOBS_PER_USER jobs for user
             for i in range(MAX_RUNNING_JOBS_PER_USER):
@@ -116,7 +113,7 @@ class TestConcurrencyLimits:
                 user_id = create_test_user(engine, f"testuser{i}")
                 users.append(user_id)
 
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue jobs across users (multiple jobs per user but less than per-user limit)
             for i in range(MAX_RUNNING_JOBS_GLOBAL):
@@ -158,7 +155,7 @@ class TestConcurrencyLimits:
                 user_id = create_test_user(engine, f"testuser{i}")
                 users.append(user_id)
 
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue and claim 3 jobs from different users
             for i in range(3):
@@ -186,7 +183,7 @@ class TestConcurrencyLimits:
         try:
             queue = JobQueue(engine, "test-worker")
             user_id = create_test_user(engine, "testuser1")
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue and claim 2 jobs for one user
             for i in range(2):
@@ -218,7 +215,7 @@ class TestConcurrencyLimits:
         try:
             queue = JobQueue(engine, "test-worker")
             user_id = create_test_user(engine, "testuser1")
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue 10 jobs
             for i in range(10):
@@ -256,7 +253,7 @@ class TestConcurrencyLimits:
             queue1 = JobQueue(engine, "test-worker-1")
             queue2 = JobQueue(engine, "test-worker-2")
             user_id = create_test_user(engine, "testuser1")
-            project_id = str(uuid4())
+            project_id = create_test_project(engine, user_id)
 
             # Enqueue jobs
             for i in range(MAX_RUNNING_JOBS_PER_USER + 2):

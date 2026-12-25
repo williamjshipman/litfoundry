@@ -22,7 +22,7 @@ class TestPathContainment:
             requested = Path("projects") / "project1"
 
             resolved = validate_contained_path(base, requested)
-            assert resolved == base / requested
+            assert resolved == (base / requested).resolve()
 
     def test_valid_nested_path(self):
         """Test that nested relative paths are accepted."""
@@ -31,7 +31,7 @@ class TestPathContainment:
             requested = Path("projects") / "abc123" / "records" / "file.json"
 
             resolved = validate_contained_path(base, requested)
-            assert resolved == base / requested
+            assert resolved == (base / requested).resolve()
 
     def test_reject_parent_directory_escape(self):
         """Test that .. escapes are rejected."""
@@ -113,7 +113,7 @@ class TestPathContainment:
 
             resolved = validate_contained_path(base, requested)
             # Should resolve to target_dir
-            assert resolved == target_dir
+            assert resolved == target_dir.resolve()
 
     def test_path_with_single_dot(self):
         """Test that . (current directory) is accepted."""
@@ -132,7 +132,7 @@ class TestPathContainment:
             requested = Path(".")
 
             resolved = validate_contained_path(base, requested)
-            assert resolved == base
+            assert resolved == base.resolve()
 
     def test_nonexistent_path_ok_if_contained(self):
         """Test that nonexistent paths are OK if they're contained."""
@@ -142,7 +142,7 @@ class TestPathContainment:
 
             # Should not raise; path doesn't need to exist
             resolved = validate_contained_path(base, requested)
-            assert resolved == base / requested
+            assert resolved == (base / requested).resolve()
 
 
 class TestUUIDGeneration:
@@ -172,7 +172,7 @@ class TestUUIDGeneration:
             path = generate_uuid_path(base)
 
             # Should be under base
-            assert str(path).startswith(str(base))
+            assert path.resolve().is_relative_to(base.resolve())
             # Name part should be a UUID
             name_part = path.name
             assert all(c in "0123456789abcdef" for c in name_part)
@@ -219,7 +219,7 @@ class TestPathContainmentIntegration:
             # Should be able to resolve records path
             requested = Path("projects") / project_id / "records"
             resolved = validate_contained_path(base, requested)
-            assert resolved == records_dir
+            assert resolved == records_dir.resolve()
 
     def test_cannot_escape_via_crafted_path(self):
         """Test that even crafted paths cannot escape."""

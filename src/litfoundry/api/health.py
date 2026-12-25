@@ -47,10 +47,10 @@ def ready():
                 raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
         finally:
             db_session.remove()
-    except Exception as e:
-        if isinstance(e, ApiError):
-            raise
-        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
+    except Exception:
+        # Without a successful catalogue lookup, admin status is unverified.
+        # Do not disclose internal readiness details in that case.
+        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required") from None
 
     try:
         # Check data root is set and accessible

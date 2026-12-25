@@ -3,17 +3,19 @@
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.pool import NullPool
 
 # Track if pragmas event handler is already registered
 _pragmas_registered = False
 
 
-def create_catalog_engine(catalog_path: Path) -> Engine:
+def create_catalog_engine(catalog_path: Path, *, require_existing: bool = False) -> Engine:
     """Create a catalogue database engine with proper configuration.
 
     Args:
         catalog_path: Path to the catalog.sqlite database file
+        require_existing: Open in read/write-only mode without creating a database
 
     Returns:
         SQLAlchemy engine configured for LitFoundry
@@ -21,21 +23,26 @@ def create_catalog_engine(catalog_path: Path) -> Engine:
     """
     global _pragmas_registered
 
-    # Ensure parent directory exists
     catalog_path = Path(catalog_path)
-    catalog_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Convert path to absolute and use forward slashes for SQLite URL
-    # SQLite URL format: sqlite:///path (forward slashes on all platforms)
-    abs_path = catalog_path.resolve()
-    posix_path = abs_path.as_posix()
-    db_url = f"sqlite:///{posix_path}"
+    if require_existing:
+        if not catalog_path.is_file():
+            raise FileNotFoundError(catalog_path)
+        # SQLite mode=rw also prevents creation if the file disappears between
+        # this check and a subsequent connection.
+        db_url = URL.create(
+            "sqlite",
+            database=catalog_path.resolve().as_uri(),
+            query={"mode": "rw", "uri": "true"},
+        )
+    else:
+        catalog_path.parent.mkdir(parents=True, exist_ok=True)
+        db_url = URL.create("sqlite", database=catalog_path.resolve().as_posix())
 
     # Create the engine with SQLite
     engine = create_engine(
         db_url,
         echo=False,
-        poolclass=None,  # Don't pool for SQLite
+        poolclass=NullPool,  # Release SQLite handles when connections close
     )
 
     # Configure SQLite pragmas on each connection (register only once)

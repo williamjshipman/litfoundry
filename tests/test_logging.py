@@ -10,6 +10,7 @@ from litfoundry.logging import (
     RedactionFilter,
     get_structured_logger,
     setup_logging,
+    shutdown_logging,
 )
 
 
@@ -356,11 +357,8 @@ class TestLoggingSetup:
     def cleanup_logging(self):
         """Clean up logging handlers after each test."""
         yield
-        # Remove all handlers to release file handles on Windows
-        root_logger = logging.getLogger()
-        for handler in root_logger.handlers[:]:
-            root_logger.removeHandler(handler)
-            handler.close()
+        # Release only the handlers owned by the application.
+        shutdown_logging()
 
     def test_setup_logging_creates_logs_directory(self, tmp_path):
         """setup_logging should create logs directory if it doesn't exist."""
@@ -446,11 +444,8 @@ class TestStructuredLogger:
     def cleanup_logging(self):
         """Clean up logging handlers after each test."""
         yield
-        # Remove all handlers to release file handles on Windows
-        root_logger = logging.getLogger()
-        for handler in root_logger.handlers[:]:
-            root_logger.removeHandler(handler)
-            handler.close()
+        # Release only the handlers owned by the application.
+        shutdown_logging()
 
     def test_get_structured_logger_returns_adapter(self):
         """get_structured_logger should return a LoggerAdapter."""

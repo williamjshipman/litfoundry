@@ -427,41 +427,28 @@ class JobQueue:
         now = datetime.now(timezone.utc)
 
         with self.catalog_engine.begin() as conn:
-            # Get current job status
+            # Update directly from the current state, so a concurrent worker
+            # cannot have a completed job overwritten by a stale cancellation.
             result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return False
-
-            current_status = row[0]
-
-            # Move to appropriate terminal state
-            if current_status == JobStatus.QUEUED.value:
-                new_status = JobStatus.CANCELLED.value
-            elif current_status == JobStatus.RUNNING.value:
-                new_status = JobStatus.CANCELLING.value
-            else:
-                # Already in terminal state
-                return False
-
-            conn.execute(
-                text(
-                    """
-                    UPDATE jobs SET status = :status, updated_at = :updated_at
-                    WHERE id = :id
-                    """
-                ),
+                text("""
+                    UPDATE jobs
+                    SET status = CASE
+                        WHEN status = :queued THEN :cancelled
+                        ELSE :cancelling
+                    END,
+                    updated_at = :updated_at
+                    WHERE id = :id AND status IN (:queued, :running)
+                    """),
                 {
-                    "status": new_status,
                     "id": job_id,
+                    "queued": JobStatus.QUEUED.value,
+                    "running": JobStatus.RUNNING.value,
+                    "cancelled": JobStatus.CANCELLED.value,
+                    "cancelling": JobStatus.CANCELLING.value,
                     "updated_at": now,
                 },
             )
-
-            return True
+            return result.rowcount > 0
 
     def mark_completed(
         self,
@@ -824,8 +811,10 @@ class JobQueue:
             if user_id:
                 result = conn.execute(
                     text(
-                        ("SELECT * FROM jobs WHERE user_id = :user_id ORDER BY created_at "
-                         "DESC LIMIT :limit")
+                        (
+                            "SELECT * FROM jobs WHERE user_id = :user_id ORDER BY created_at "
+                            "DESC LIMIT :limit"
+                        )
                     ),
                     {"user_id": user_id, "limit": limit},
                 )
@@ -1224,6 +1213,16 @@ class JobQueue:
     @staticmethod
     def _row_to_job(row) -> Job:
         """Convert a database row to a Job object."""
+
+        def parse_timestamp(value):
+            # Raw SQLite text() query results do not apply SQLAlchemy's
+            # datetime conversion. Normalize the stored ISO values here.
+            if isinstance(value, str):
+                value = datetime.fromisoformat(value)
+            if value is not None and value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value
+
         return Job(
             id=row[0],
             project_id=row[1],
@@ -1232,9 +1231,9 @@ class JobQueue:
             status=JobStatus(row[4]),
             scope_json=row[5],
             priority=row[6],
-            not_before=row[7],
+            not_before=parse_timestamp(row[7]),
             lease_owner=row[8],
-            lease_expires_at=row[9],
+            lease_expires_at=parse_timestamp(row[9]),
             attempt=row[10],
             max_attempts=row[11],
             progress_json=row[12],
@@ -1243,8 +1242,8 @@ class JobQueue:
             error_cause=row[15],
             correlation_id=row[16],
             idempotency_key=row[17],
-            created_at=row[18],
-            updated_at=row[19],
-            started_at=row[20],
-            completed_at=row[21],
+            created_at=parse_timestamp(row[18]),
+            updated_at=parse_timestamp(row[19]),
+            started_at=parse_timestamp(row[20]),
+            completed_at=parse_timestamp(row[21]),
         )

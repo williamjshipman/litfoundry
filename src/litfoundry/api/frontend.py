@@ -10,7 +10,7 @@ import logging
 import mimetypes
 from pathlib import Path
 
-from flask import jsonify, make_response, request
+from flask import abort, jsonify, make_response, request
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +182,8 @@ def setup_frontend_routes(app):
             return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
 
         # Let /api/* routes through (they're handled by blueprints)
-        if path.startswith("api/"):
-            return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
+        if path == "api" or path.startswith("api/"):
+            abort(404)
 
         # Serve the SPA shell if:
         # 1. accept_mimetypes.accept_html is True (HTML explicitly accepted)

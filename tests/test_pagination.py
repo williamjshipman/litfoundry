@@ -111,7 +111,9 @@ def test_check_if_match_success(client):
         result = check_if_match(1)
         return {"match": result}
 
-    response = client.put("/test-if-match", headers={"If-Match": 'W/"1"'})
+    response = client.put(
+        "/test-if-match", headers={"Origin": "http://localhost", "If-Match": 'W/"1"'}
+    )
     assert response.get_json()["match"] is True
 
 
@@ -123,7 +125,9 @@ def test_check_if_match_mismatch(client):
         result = check_if_match(2)
         return {"match": result}
 
-    response = client.put("/test-if-match-mismatch", headers={"If-Match": 'W/"1"'})
+    response = client.put(
+        "/test-if-match-mismatch", headers={"Origin": "http://localhost", "If-Match": 'W/"1"'}
+    )
     assert response.get_json()["match"] is False
 
 
@@ -135,7 +139,7 @@ def test_check_if_match_missing(client):
         result = check_if_match(1)
         return {"match": result}
 
-    response = client.put("/test-if-match-missing")
+    response = client.put("/test-if-match-missing", headers={"Origin": "http://localhost"})
     assert response.get_json()["match"] is False
 
 
@@ -151,7 +155,9 @@ def test_concurrent_update_conflict(client):
         return {"updated": True}
 
     # Client has revision 1, but current is 2
-    response = client.put("/test-concurrent", headers={"If-Match": 'W/"1"'})
+    response = client.put(
+        "/test-concurrent", headers={"Origin": "http://localhost", "If-Match": 'W/"1"'}
+    )
     assert response.status_code == 409
     data = response.get_json()
     assert data["code"] == "CONFLICT"
@@ -168,7 +174,9 @@ def test_concurrent_update_success(client):
             return conflict, 409
         return {"updated": True}
 
-    response = client.put("/test-concurrent-ok", headers={"If-Match": 'W/"1"'})
+    response = client.put(
+        "/test-concurrent-ok", headers={"Origin": "http://localhost", "If-Match": 'W/"1"'}
+    )
     assert response.status_code == 200
     assert response.get_json()["updated"] is True
 

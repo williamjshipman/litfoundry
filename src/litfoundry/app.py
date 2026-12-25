@@ -25,30 +25,61 @@ def create_app(config: dict | None = None) -> Flask:
     app.config.setdefault("MAX_CONTENT_LENGTH", 512 * 1024 * 1024)  # 512MB for uploads
     app.config.setdefault("JSON_PAYLOAD_MAX_SIZE", 16 * 1024 * 1024)  # 16MB for JSON
 
-    # Configure database session factory if DATA_ROOT is provided
+    # Configure the catalogue without implicitly initializing it.
     from pathlib import Path
+    from typing import Any
 
-    from sqlalchemy.orm import scoped_session, sessionmaker
+    from sqlalchemy.orm import Session, scoped_session, sessionmaker
 
-    from litfoundry.catalog import Base, create_catalog_engine
+    from litfoundry.api.errors import catalogue_unavailable_error
+    from litfoundry.catalog import create_catalog_engine
 
     data_root = app.config.get("DATA_ROOT") or app.config.get("LITFOUNDRY_DATA_ROOT")
+
+    class _UnavailableSessionFactory(sessionmaker[Session]):
+        """Fail-fast sessionmaker with the standard scoped-session interface."""
+
+        def __call__(self, **_kwargs: Any) -> Session:
+            raise catalogue_unavailable_error()
+
+    catalog_path = None
     if data_root is not None:
         if not isinstance(data_root, (str, Path)):
             raise TypeError("DATA_ROOT must be a path")
         data_root_path = Path(data_root)
         catalog_path = data_root_path / "catalog.sqlite"
-        engine = create_catalog_engine(catalog_path)
-        Base.metadata.create_all(engine)  # Ensure tables exist
-
-        session_factory = sessionmaker(bind=engine)
-        app.config["DB_SESSION_FACTORY"] = scoped_session(session_factory)
         app.config["DATA_ROOT"] = data_root_path
 
+    # Explicitly supplied session factories take precedence. Use the same
+    # scoped-session interface even when there is no catalogue.
+    if app.config.get("DB_SESSION_FACTORY") is None:
+        try:
+            if catalog_path is None:
+                raise FileNotFoundError("No data root configured")
+            engine = create_catalog_engine(catalog_path, require_existing=True)
+        except FileNotFoundError:
+            app.config["DB_SESSION_FACTORY"] = scoped_session(_UnavailableSessionFactory())
+        else:
+            app.config["DB_SESSION_FACTORY"] = scoped_session(sessionmaker(bind=engine))
+    elif not isinstance(app.config["DB_SESSION_FACTORY"], scoped_session):
+        app.config["DB_SESSION_FACTORY"] = scoped_session(app.config["DB_SESSION_FACTORY"])
+
+    @app.teardown_appcontext
+    def remove_catalog_session(_error: BaseException | None) -> None:
+        app.config["DB_SESSION_FACTORY"].remove()
+
     # Configure JWT
-    app.config.setdefault(
-        "JWT_SECRET_KEY", app.config.get("SECRET_KEY", "dev-key-change-in-production")
-    )
+    if not app.config.get("JWT_SECRET_KEY"):
+        signing_key = app.config.get("SECRET_KEY")
+        if signing_key is None and data_root is not None:
+            from litfoundry.secrets import SecretManager
+
+            manager = SecretManager(Path(data_root) / "secret_material")
+            if manager.session_signing_key_path.is_file():
+                signing_key = manager.get_session_signing_key()
+        # Missing keys fail closed; the app factory must never generate a
+        # replacement or use a shared default.
+        app.config["JWT_SECRET_KEY"] = signing_key
     app.config.setdefault("JWT_TOKEN_LOCATION", ["cookies"])
     app.config.setdefault("JWT_COOKIE_SECURE", True)  # HTTPS only
     app.config.setdefault("JWT_COOKIE_CSRF_PROTECT", True)

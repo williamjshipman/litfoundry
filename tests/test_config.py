@@ -2,6 +2,7 @@
 
 import os
 import sys
+from pathlib import Path
 from unittest import mock
 
 from litfoundry.config import Config
@@ -15,7 +16,7 @@ class TestConfigDefaults:
         with mock.patch.object(sys, "platform", "win32"):
             with mock.patch.dict(os.environ, {"PROGRAMDATA": "C:\\ProgramData"}):
                 root = Config.get_default_data_root()
-                assert str(root) == "C:\\ProgramData\\LitFoundry"
+                assert root == Path("C:\\ProgramData") / "LitFoundry"
 
     def test_default_data_root_macos(self):
         """Test macOS data root default."""

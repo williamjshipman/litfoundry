@@ -20,11 +20,7 @@ _password_hasher = argon2.PasswordHasher(
 
 # Dummy hash for timing equalization - created from a dummy password with the hasher
 # This is just a valid Argon2 hash that we'll never match but will take time to verify
-_dummy_hash = (
-    "$argon2id$v=19$m=65536,t=2,p=4$"
-    "0000000000000000000000000000000=$"
-    "0000000000000000000000000000000="
-)
+_dummy_hash = "$argon2id$v=19$m=65536,t=2,p=4$1MnveLS9djy8plKnOjJvtg$fcK/Nj+qqFKsrGLyxjOQdw"
 
 
 class IdentityProvider(ABC):

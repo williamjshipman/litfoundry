@@ -1,5 +1,6 @@
 """Background job endpoints."""
 
+from pathlib import Path
 from typing import cast
 
 from flask import Blueprint, current_app, jsonify
@@ -7,31 +8,40 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import text
 from werkzeug.exceptions import Forbidden, NotFound
 
+from litfoundry.api.errors import ApiError, catalogue_unavailable_error
 from litfoundry.jobs.queue import JobQueue
 
 jobs_bp = Blueprint("jobs", __name__, url_prefix="/api/v1/jobs")
 
 
-def get_job_queue() -> JobQueue:
-    """Get the job queue from Flask app context."""
-    if "job_queue" not in current_app.config:
-        # Lazy initialize the job queue
-        from litfoundry.catalog import create_catalog_engine
-
-        catalog_path = current_app.config["DATA_ROOT"] / "catalog.sqlite"
-        engine = create_catalog_engine(catalog_path)
-        current_app.config["job_queue"] = JobQueue(engine)
-    return cast(JobQueue, current_app.config["job_queue"])
-
-
 def get_catalog_engine():
-    """Get the catalog database engine."""
+    """Get the catalogue engine without implicitly creating a database."""
+    data_root = current_app.config.get("DATA_ROOT")
+    if data_root is None:
+        raise catalogue_unavailable_error()
+
+    catalog_path = Path(data_root) / "catalog.sqlite"
+    if not catalog_path.is_file():
+        raise catalogue_unavailable_error()
+
     if "catalog_engine" not in current_app.config:
         from litfoundry.catalog import create_catalog_engine
 
-        catalog_path = current_app.config["DATA_ROOT"] / "catalog.sqlite"
-        current_app.config["catalog_engine"] = create_catalog_engine(catalog_path)
+        try:
+            current_app.config["catalog_engine"] = create_catalog_engine(
+                catalog_path, require_existing=True
+            )
+        except FileNotFoundError:
+            raise catalogue_unavailable_error() from None
     return current_app.config["catalog_engine"]
+
+
+def get_job_queue() -> JobQueue:
+    """Get the job queue using an existing catalogue."""
+    engine = get_catalog_engine()
+    if "job_queue" not in current_app.config:
+        current_app.config["job_queue"] = JobQueue(engine)
+    return cast(JobQueue, current_app.config["job_queue"])
 
 
 def accepted_response(job_id: str, status: str, status_url: str):
@@ -136,9 +146,9 @@ def list_jobs():
                 "error_code": job.error_code,
                 "error_message": job.error_message,
                 "error_cause": job.error_cause,
-                "created_at": job.created_at.isoformat() if job.created_at else None,
-                "started_at": job.started_at.isoformat() if job.started_at else None,
-                "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+                "created_at": job.created_at,
+                "started_at": job.started_at,
+                "completed_at": job.completed_at,
             }
         )
 
@@ -193,9 +203,9 @@ def get_job(job_id: str):
             "attempt": job.attempt,
             "max_attempts": job.max_attempts,
             "correlation_id": job.correlation_id,
-            "created_at": job.created_at.isoformat() if job.created_at else None,
-            "started_at": job.started_at.isoformat() if job.started_at else None,
-            "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+            "completed_at": job.completed_at,
         }
     ), 200
 
@@ -220,3 +230,29 @@ def get_queue_health():
     health = queue.get_queue_health()
 
     return jsonify(health), 200
+
+
+@jobs_bp.route("/<job_id>/cancel", methods=["POST"])
+@jwt_required()
+def cancel_job(job_id: str):
+    """Request cancellation; only the requester or administrator can cancel."""
+    user_id = get_jwt_identity()
+    with get_catalog_engine().connect() as conn:
+        row = conn.execute(
+            text("SELECT role FROM users WHERE id = :id AND active = 1"),
+            {"id": user_id},
+        ).fetchone()
+    if row is None:
+        raise ApiError(code="FORBIDDEN", status=403, message="Job cancellation is not permitted")
+    queue = get_job_queue()
+    job = queue.get_job(job_id)
+    if job is None:
+        raise NotFound("Job not found")
+    if job.user_id != user_id and row[0] != "admin":
+        raise ApiError(code="FORBIDDEN", status=403, message="Job cancellation is not permitted")
+
+    queue.cancel_job(job_id)
+    job = queue.get_job(job_id)
+    if job is None:
+        raise NotFound("Job not found")
+    return accepted_response(job_id, job.status.value, f"/api/v1/jobs/{job_id}")

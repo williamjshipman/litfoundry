@@ -32,8 +32,10 @@ def _login_as_admin(client, db_session):
     )
     assert response.status_code == 200, f"Login failed: {response.get_json()}"
 
-    # Flask test client should automatically preserve cookies, but if it doesn't work,
-    # we can manually set headers. For now, trust that Flask's test_client preserves cookies.
+    csrf = client.get_cookie("csrf_access_token")
+    assert csrf is not None
+    client.environ_base["HTTP_X_CSRF_TOKEN"] = csrf.value
+    client.environ_base["HTTP_ORIGIN"] = "http://localhost"
     return client, admin.id
 
 
@@ -64,6 +66,7 @@ class TestAdminUserListAndCreate:
         assert data["account_type"] == "local"
         assert data["role"] == "user"
         assert data["active"] is True
+        assert data["must_change_password"] is True
 
     def test_create_user_missing_username(self, client, db_session):
         """Creating user without username fails."""
@@ -99,15 +102,14 @@ class TestAdminUserListAndCreate:
         assert response.status_code == 400
 
     def test_create_admin_user(self, client, db_session):
-        """Admin can create another admin user."""
+        """The built-in admin cannot create a second administrator."""
         _login_as_admin(client, db_session)
         response = client.post(
             "/api/v1/admin/users",
             json={"username": "newadmin", "password": "AdminPass123", "role": "admin"},
         )
-        assert response.status_code == 201
-        data = response.get_json()
-        assert data["role"] == "admin"
+        assert response.status_code == 403
+        assert response.get_json()["code"] == "FORBIDDEN"
 
 
 class TestAdminUserUpdate:
@@ -128,14 +130,14 @@ class TestAdminUserUpdate:
         assert data["active"] is False
 
     def test_update_user_role(self, client, db_session):
-        """Admin can update user role."""
+        """A regular user cannot be promoted to administrator."""
         _login_as_admin(client, db_session)
         response = client.post(
             "/api/v1/admin/users", json={"username": "testuser", "password": "Pass123456"}
         )
         user_id = response.get_json()["id"]
         response = client.patch(f"/api/v1/admin/users/{user_id}", json={"role": "admin"})
-        assert response.status_code == 200
+        assert response.status_code == 403
 
     def test_cannot_disable_admin_account(self, client, db_session):
         """Cannot disable the admin account."""
@@ -313,9 +315,31 @@ class TestAdminEndpointsSecurity:
         )
         assert response.status_code == 200
 
+        csrf = client.get_cookie("csrf_access_token")
+        assert csrf is not None
+        client.environ_base["HTTP_X_CSRF_TOKEN"] = csrf.value
+        client.environ_base["HTTP_ORIGIN"] = "http://localhost"
+
         # Try to create user - should fail
         response = client.post(
             "/api/v1/admin/users", json={"username": "another", "password": "Pass123456"}
+        )
+        assert response.status_code == 403
+
+    def test_admin_mutation_requires_csrf(self, client, db_session):
+        """Even a logged-in administrator cannot mutate data without CSRF."""
+        _login_as_admin(client, db_session)
+        client.environ_base.pop("HTTP_X_CSRF_TOKEN")
+        response = client.post(
+            "/api/v1/admin/users", json={"username": "blocked", "password": "SecurePass123"}
+        )
+        assert response.status_code == 403
+
+    def test_admin_web_password_reset_refused(self, client, db_session):
+        """The sole admin password recovery is host-only."""
+        _, admin_id = _login_as_admin(client, db_session)
+        response = client.post(
+            f"/api/v1/admin/users/{admin_id}/reset-password", json={"password": "NewPass123"}
         )
         assert response.status_code == 403
 

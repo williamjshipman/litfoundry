@@ -9,6 +9,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool
 
 
 def create_project_engine(project_path: Path) -> Engine:
@@ -33,14 +34,10 @@ def create_project_engine(project_path: Path) -> Engine:
     db_url = f"sqlite:///{posix_path}"
 
     # Create the engine with SQLite, NullPool for no connection pooling
-    engine = create_engine(
-        db_url,
-        echo=False,
-        poolclass=None,  # NullPool - no connection pooling
-    )
+    engine = create_engine(db_url, echo=False, poolclass=NullPool)
 
     # Configure SQLite pragmas on each connection (per task spec)
-    @event.listens_for(Engine, "connect")
+    @event.listens_for(engine, "connect")
     def set_sqlite_pragmas(dbapi_conn, connection_record):
         """Set SQLite pragmas for production use."""
         cursor = dbapi_conn.cursor()
