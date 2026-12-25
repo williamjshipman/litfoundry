@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 
 class ProjectDatabaseRouter:
@@ -49,7 +50,7 @@ class ProjectDatabaseRouter:
         if len(self._engine_cache) > self._max_cached_engines:
             # Remove first item (oldest in insertion order, Python 3.7+)
             oldest_key = next(iter(self._engine_cache))
-            del self._engine_cache[oldest_key]
+            self._engine_cache.pop(oldest_key).dispose()
 
     def _check_containment(self, project_path: Path) -> None:
         """Verify that project path is contained within data root.
@@ -139,14 +140,10 @@ class ProjectDatabaseRouter:
             posix_path = abs_path.as_posix()
             db_url = f"sqlite:///{posix_path}"
 
-            engine = create_engine(
-                db_url,
-                echo=False,
-                poolclass=None,  # NullPool - no connection pooling
-            )
+            engine = create_engine(db_url, echo=False, poolclass=NullPool)
 
             # Configure SQLite pragmas on each connection
-            @event.listens_for(Engine, "connect")
+            @event.listens_for(engine, "connect")
             def set_sqlite_pragmas(dbapi_conn, connection_record):
                 """Set SQLite pragmas for production use."""
                 cursor = dbapi_conn.cursor()

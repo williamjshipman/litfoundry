@@ -45,7 +45,8 @@ def log_audit_event(
     error_message: str | None = None,
 ):
     """Log an audit event for an admin action."""
-    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    # Use a distinct session so auditing cannot close the caller's transaction.
+    db_session = current_app.config["DB_SESSION_FACTORY"].session_factory()
     try:
         try:
             verify_jwt_in_request()
@@ -74,7 +75,7 @@ def log_audit_event(
     except Exception as e:
         current_app.logger.warning(f"Failed to log audit event: {str(e)}")
     finally:
-        db_session.remove()
+        db_session.close()
 
 
 @bp.route("/auth-settings", methods=["GET"])
@@ -277,6 +278,11 @@ def create_user():
                 code="VALIDATION_ERROR", status=400, message="role must be 'admin' or 'user'"
             )
 
+        if role == "admin":
+            raise ApiError(
+                code="FORBIDDEN", status=403, message="Only the built-in admin is allowed"
+            )
+
         if account_type == "local":
             # Local user creation
             if not data.get("username"):
@@ -313,9 +319,7 @@ def create_user():
             )
 
             if existing:
-                raise ApiError(
-                    code="DUPLICATE_USERNAME", status=409, message="Username already exists"
-                )
+                raise ApiError(code="CONFLICT", status=409, message="Username already exists")
 
             # Get LocalProvider and hash password
             from litfoundry.auth import get_password_hasher
@@ -330,7 +334,7 @@ def create_user():
                 username=username,
                 username_normalized=username_normalized,
                 password_hash=password_hash,
-                must_change_password=False,
+                must_change_password=True,
                 role=role,
                 active=True,
                 session_version=0,
@@ -356,6 +360,8 @@ def create_user():
                     "account_type": user.account_type,
                     "role": user.role,
                     "active": user.active,
+                    "must_change_password": user.must_change_password,
+                    "session_version": user.session_version,
                     "created_at": user.created_at.isoformat(),
                     "updated_at": user.updated_at.isoformat(),
                 }
@@ -410,9 +416,7 @@ def create_user():
             )
 
             if existing_user:
-                raise ApiError(
-                    code="DUPLICATE_USERNAME", status=409, message="Username already exists"
-                )
+                raise ApiError(code="CONFLICT", status=409, message="Username already exists")
 
             # Create the AD user
             user = User(
@@ -584,7 +588,7 @@ def update_user(user_id):
                     db_session.add(user)
                     db_session.commit()
 
-                    revoke_user_sessions(user_id)
+                    revoke_user_sessions(user_id, db_session)
 
                     # Log audit event
                     log_audit_event(
@@ -652,6 +656,10 @@ def update_user(user_id):
                 raise ApiError(
                     code="VALIDATION_ERROR", status=400, message="role must be 'admin' or 'user'"
                 )
+            if role == "admin" and user.role != "admin":
+                raise ApiError(
+                    code="FORBIDDEN", status=403, message="Only the built-in admin is allowed"
+                )
             user.role = role
 
         user.updated_at = datetime.now(timezone.utc)
@@ -673,6 +681,8 @@ def update_user(user_id):
                 "account_type": user.account_type,
                 "role": user.role,
                 "active": user.active,
+                "must_change_password": user.must_change_password,
+                "session_version": user.session_version,
                 "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
                 "created_at": user.created_at.isoformat(),
                 "updated_at": user.updated_at.isoformat(),
@@ -730,20 +740,23 @@ def reset_user_password(user_id):
                 message="Cannot reset password for non-local accounts",
             )
 
+        if user.role == "admin":
+            raise ApiError(code="FORBIDDEN", status=403, message="Use host-only admin recovery")
+
         # Hash new password
         from litfoundry.auth import get_password_hasher
 
         hasher = get_password_hasher()
         password_hash = hasher.hash(data["password"])
         user.password_hash = password_hash
-        user.must_change_password = False
+        user.must_change_password = True
         user.session_version += 1
         user.updated_at = datetime.now(timezone.utc)
         db_session.add(user)
         db_session.commit()
 
         # Revoke all sessions for this user
-        revoke_user_sessions(user_id)
+        revoke_user_sessions(user_id, db_session)
 
         # Log audit event
         log_audit_event(action="reset_password", resource_type="user", resource_id=user_id)
@@ -755,6 +768,8 @@ def reset_user_password(user_id):
                 "account_type": user.account_type,
                 "role": user.role,
                 "active": user.active,
+                "must_change_password": user.must_change_password,
+                "session_version": user.session_version,
                 "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
                 "created_at": user.created_at.isoformat(),
                 "updated_at": user.updated_at.isoformat(),
@@ -802,7 +817,7 @@ def revoke_user_sessions_endpoint(user_id):
         db_session.commit()
 
         # Revoke refresh tokens
-        revoke_user_sessions(user_id)
+        revoke_user_sessions(user_id, db_session)
 
         # Log audit event
         log_audit_event(action="revoke_sessions", resource_type="user", resource_id=user_id)
@@ -814,6 +829,8 @@ def revoke_user_sessions_endpoint(user_id):
                 "account_type": user.account_type,
                 "role": user.role,
                 "active": user.active,
+                "must_change_password": user.must_change_password,
+                "session_version": user.session_version,
                 "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
                 "created_at": user.created_at.isoformat(),
                 "updated_at": user.updated_at.isoformat(),

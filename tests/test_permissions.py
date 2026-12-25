@@ -207,9 +207,9 @@ class TestPermissionsGeneral:
                 apply_permissions(root)
                 assert root.exists()
 
-    def test_apply_permissions_nonexistent_path(self):
+    def test_apply_permissions_nonexistent_path(self, tmp_path):
         """Test behavior when path doesn't exist."""
-        root = Path("/nonexistent/path/that/does/not/exist")
+        root = tmp_path / "missing"
         # Should raise an error from either win32security or os.chmod
         with pytest.raises((OSError, Exception)):
             apply_permissions(root)

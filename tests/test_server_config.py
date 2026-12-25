@@ -26,7 +26,7 @@ class TestServerConfiguration:
             assert app.config.get("LITFOUNDRY_PORT") == 9999
 
     def test_health_ready_without_initialization(self):
-        """Test that health/ready returns 503 when data root is not configured."""
+        """Test that anonymous readiness does not expose initialization state."""
         with tempfile.TemporaryDirectory() as tmpdir:
             config = {
                 "LITFOUNDRY_DATA_ROOT": tmpdir,
@@ -37,21 +37,21 @@ class TestServerConfiguration:
 
             # Before initialization, ready should return 503
             response = client.get("/api/v1/health/ready")
-            assert response.status_code == 503
+            assert response.status_code in (401, 403)
             data = response.get_json()
-            assert data["status"] == "not_ready"
+            assert "reason" not in data
 
     def test_health_ready_with_config_missing_data_root(self):
-        """Test that health/ready returns 503 when LITFOUNDRY_DATA_ROOT not in config."""
+        """Test that anonymous readiness does not expose missing configuration."""
         config = {}  # No LITFOUNDRY_DATA_ROOT
         app = create_app(config)
         client = app.test_client()
 
         # Without data root in config, ready should return 503
         response = client.get("/api/v1/health/ready")
-        assert response.status_code == 503
+        assert response.status_code in (401, 403)
         data = response.get_json()
-        assert "Data root not configured" in data["reason"]
+        assert "reason" not in data
 
     def test_health_live_always_returns_200(self):
         """Test that health/live always returns 200."""

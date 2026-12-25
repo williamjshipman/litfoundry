@@ -27,29 +27,30 @@ def test_openapi_document_contract():
         with open(openapi_path) as f:
             openapi = yaml.safe_load(f)
 
-        # Get documented paths (remove basePath, only look at endpoints)
-        documented_paths = set(openapi.get("paths", {}).keys())
+        # Compare every actual API path and method, excluding Flask's automatic
+        # HEAD/OPTIONS and the non-API SPA/static routes.
+        import re
 
-        # Get registered routes
-        registered_routes = set()
-        for rule in app.url_map.iter_rules():
-            # Skip Flask internal routes
-            if rule.endpoint.startswith("static"):
-                continue
-            if rule.rule == "/":
-                continue
-            # Only include API v1 routes for now
-            if "/api/v1" in rule.rule:
-                # Normalize the route (remove IDs, convert to OpenAPI path format)
-                path = rule.rule.replace("/api/v1", "")
-                # Convert Flask route params like <id> to OpenAPI format {id}
-                import re
-
-                path = re.sub(r"<([^>:]+)(?::[^>]*)?>", r"{\1}", path)
-                registered_routes.add(path)
-
-        # Check that at least /health is documented
-        assert "/health" in documented_paths
+        http_methods = {"get", "post", "put", "patch", "delete"}
+        documented = {
+            (path, method)
+            for path, operations in openapi["paths"].items()
+            for method in operations
+            if method in http_methods
+        }
+        registered = {
+            (
+                re.sub(r"<(?:[^>:]+:)?([^>]+)>", r"{\1}", rule.rule.removeprefix("/api/v1")),
+                method.lower(),
+            )
+            for rule in app.url_map.iter_rules()
+            if rule.rule.startswith("/api/v1/")
+            for method in rule.methods
+            if method.lower() in http_methods
+        }
+        assert registered == documented, (
+            f"Undocumented: {registered - documented}; stale: {documented - registered}"
+        )
 
 
 def test_error_codes_documented():

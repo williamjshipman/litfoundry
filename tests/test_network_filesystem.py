@@ -57,39 +57,39 @@ class TestWindowsNetworkDetection:
 class TestLinuxNetworkDetection:
     """Linux network filesystem detection tests."""
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="Linux only")
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
     def test_reject_nfs_mount_mocked(self):
         """Test that NFS mounts are rejected."""
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mountinfo_content = """
+            mountinfo_content = f"""
 26 25 0:25 / /dev devtmpfs rw,nosuid,size=4096k,nr_inodes=1024,mode=755 - devtmpfs devtmpfs rw
 27 25 0:26 / /dev/shm tmpfs rw,nosuid,nodev - tmpfs tmpfs rw
 28 25 0:27 / /run tmpfs rw,nosuid,nodev,mode=755 - tmpfs tmpfs rw
 29 25 0:28 / /run/lock tmpfs rw,nosuid,nodev,noexec,mode=1777 - tmpfs tmpfs rw
-80 29 8:1 / /mnt nfs ro,relatime,vers=4.2,rsize=131072,wsize=131072 - nfs server:/export rw
+80 29 8:1 / {root.resolve()} nfs ro,relatime - nfs server:/export rw
 """
             # Mock /proc/self/mountinfo to include an NFS mount
             with mock.patch("builtins.open", mock.mock_open(read_data=mountinfo_content)):
                 with pytest.raises(ValueError, match="network filesystem nfs"):
                     check_network_filesystem(root)
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="Linux only")
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
     def test_reject_cifs_mount_mocked(self):
         """Test that CIFS (SMB) mounts are rejected."""
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mountinfo_content = """
+            mountinfo_content = f"""
 28 25 0:27 / /run tmpfs rw,nosuid,nodev,mode=755 - tmpfs tmpfs rw
-80 29 0:50 / /mnt cifs rw,relatime,vers=3.1.1,username=user,uid=1000 - cifs //server/share rw
+80 29 0:50 / {root.resolve()} cifs rw,relatime - cifs //server/share rw
 """
             with mock.patch("builtins.open", mock.mock_open(read_data=mountinfo_content)):
                 with pytest.raises(ValueError, match="network filesystem cifs"):
                     check_network_filesystem(root)
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="Linux only")
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
     def test_accept_local_mount_mocked(self):
         """Test that local mounts (ext4, btrfs, etc.) are accepted."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -105,7 +105,7 @@ class TestLinuxNetworkDetection:
                 # Should not raise
                 check_network_filesystem(root)
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="Linux only")
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
     def test_accept_path_when_mountinfo_unavailable(self):
         """Test that paths are accepted when /proc/self/mountinfo is unavailable."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -125,10 +125,10 @@ class TestMacOSNetworkDetection:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mnttab_content = """server:/export /mnt nfs rw,nodev,nosuid,noatime 0 0
-/dev/disk1s1 / apfs rw,local,journaled,nodev,nosuid 0 0
+            mount_content = f"""server:/export on {root} (nfs, nodev, nosuid)
+/dev/disk1s1 on / (apfs, local, journaled)
 """
-            with mock.patch("builtins.open", mock.mock_open(read_data=mnttab_content)):
+            with mock.patch("subprocess.run", return_value=mock.Mock(stdout=mount_content)):
                 with pytest.raises(ValueError, match="network filesystem nfs"):
                     check_network_filesystem(root)
 
@@ -138,10 +138,10 @@ class TestMacOSNetworkDetection:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mnttab_content = """//user@server/share /mnt smbfs rw,nodev,nosuid 0 0
-/dev/disk1s1 / apfs rw,local,journaled,nodev,nosuid 0 0
+            mount_content = f"""//user@server/share on {root} (smbfs, nodev, nosuid)
+/dev/disk1s1 on / (apfs, local, journaled)
 """
-            with mock.patch("builtins.open", mock.mock_open(read_data=mnttab_content)):
+            with mock.patch("subprocess.run", return_value=mock.Mock(stdout=mount_content)):
                 with pytest.raises(ValueError, match="network filesystem smbfs"):
                     check_network_filesystem(root)
 
@@ -151,20 +151,20 @@ class TestMacOSNetworkDetection:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mnttab_content = """/dev/disk1s1 / apfs rw,local,journaled,nodev,nosuid 0 0
-/dev/disk2s1 /Volumes/Data hfs+ rw,local,nodev,nosuid 0 0
+            mount_content = """/dev/disk1s1 on / (apfs, local, journaled)
+/dev/disk2s1 on /Volumes/Data (hfs, local, nodev)
 """
-            with mock.patch("builtins.open", mock.mock_open(read_data=mnttab_content)):
+            with mock.patch("subprocess.run", return_value=mock.Mock(stdout=mount_content)):
                 # Should not raise
                 check_network_filesystem(root)
 
     @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
-    def test_accept_path_when_mnttab_unavailable(self):
-        """Test that paths are accepted when /etc/mnttab is unavailable."""
+    def test_accept_path_when_mount_unavailable(self):
+        """Test graceful fallback when the mount command is unavailable."""
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            with mock.patch("builtins.open", side_effect=FileNotFoundError):
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError):
                 # Should not raise; allows graceful fallback
                 check_network_filesystem(root)
 

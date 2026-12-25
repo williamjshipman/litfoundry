@@ -372,6 +372,8 @@ def get_auth_methods():
 
         return jsonify({"methods": methods}), 200
 
+    except ApiError:
+        raise
     except Exception:
         current_app.logger.exception("Failed to get auth methods")
         raise ApiError(code="INTERNAL_ERROR", status=500, message="Failed to get auth methods")

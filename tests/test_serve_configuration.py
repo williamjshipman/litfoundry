@@ -16,6 +16,7 @@ from unittest import mock
 from litfoundry.app import create_app
 from litfoundry.config import Config
 from litfoundry.initialization import initialize_data_root
+from tests.conftest import login_test_admin
 
 
 class TestServeConfiguration:
@@ -49,12 +50,13 @@ class TestServeConfiguration:
             app = create_app(config)
 
             with app.test_client() as client:
+                login_test_admin(app, client)
                 response = client.get("/api/v1/health/ready")
                 assert response.status_code == 200
                 assert response.json["status"] == "ready"
 
     def test_readiness_check_fails_without_data_root(self):
-        """Verify GET /api/v1/health/ready returns 503 when data root not configured."""
+        """Verify anonymous readiness reveals no details without a configured root."""
         config = {
             "LITFOUNDRY_RUN_MODE": "server",
             # No LITFOUNDRY_DATA_ROOT set
@@ -63,8 +65,8 @@ class TestServeConfiguration:
 
         with app.test_client() as client:
             response = client.get("/api/v1/health/ready")
-            assert response.status_code == 503
-            assert "not configured" in response.json["reason"].lower()
+            assert response.status_code in (401, 403)
+            assert "reason" not in response.json
 
     def test_host_allowlist_rejects_unknown_host(self):
         """Verify unknown Host header is rejected with 400."""
@@ -221,15 +223,9 @@ class TestServeConfiguration:
 
                 # Verify readiness check would work (app is properly configured)
                 with app.test_client() as client:
+                    login_test_admin(app, client)
                     response = client.get("/api/v1/health/ready")
                     assert response.status_code == 200, (
                         f"Readiness check failed; fix not working. Got {response.status_code}"
                     )
                     assert response.json["status"] == "ready"
-
-                # Clean up logging handlers to release file locks
-                import logging
-
-                for handler in logging.root.handlers[:]:
-                    logging.root.removeHandler(handler)
-                    handler.close()

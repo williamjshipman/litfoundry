@@ -119,6 +119,19 @@ class JSONFormatter(Formatter):
         return json.dumps(log_obj)
 
 
+class LitFoundryFileHandler(RotatingFileHandler):
+    """File handler owned by LitFoundry, not the embedding process."""
+
+
+def shutdown_logging() -> None:
+    """Release only LitFoundry-owned log files."""
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers[:]:
+        if isinstance(handler, LitFoundryFileHandler):
+            root_logger.removeHandler(handler)
+            handler.close()
+
+
 def setup_logging(
     data_root: Path,
     process_name: str = "litfoundry",
@@ -144,11 +157,11 @@ def setup_logging(
     root_logger.setLevel(level)
 
     # Remove existing handlers to avoid duplicates
-    root_logger.handlers.clear()
+    shutdown_logging()
 
     # Create rotating file handler
     log_file = logs_dir / "litfoundry.log"
-    file_handler = RotatingFileHandler(
+    file_handler = LitFoundryFileHandler(
         log_file,
         maxBytes=max_bytes,
         backupCount=backup_count,

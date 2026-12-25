@@ -88,7 +88,7 @@ def test_x_request_id_header_on_all_responses(client):
 
 def test_x_request_id_on_error_response(client):
     """Test that X-Request-ID header is set on error responses."""
-    response = client.get("/nonexistent")
+    response = client.get("/api/v1/nonexistent")
 
     assert response.status_code == 404
     assert "X-Request-ID" in response.headers

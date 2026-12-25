@@ -2,6 +2,7 @@
 
 from litfoundry.app import create_app
 from litfoundry.initialization import initialize_data_root
+from tests.conftest import login_test_admin
 
 
 class TestOfflineOperation:
@@ -26,6 +27,7 @@ class TestOfflineOperation:
         client = app.test_client()
 
         # Readiness check should work without network
+        login_test_admin(app, client)
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
 
@@ -76,6 +78,7 @@ class TestOfflineOperation:
         client = app.test_client()
 
         # Readiness check verifies catalogue connectivity
+        login_test_admin(app, client)
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
         data = response.get_json()
@@ -171,6 +174,7 @@ class TestNetworkResilience:
         assert response.get_json()["status"] == "alive"
 
         # Readiness check should work offline (catalogue already initialized)
+        login_test_admin(app, client)
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 200
         checks = response.get_json().get("checks", {})
