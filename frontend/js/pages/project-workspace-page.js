@@ -2,12 +2,15 @@
  * Project workspace page with tabs for different sections.
  */
 
-import { h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { defineComponent, h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
 /**
  * Sharing Tab Component
  */
-function SharingTab({ projectId, apiClient }) {
+const SharingTab = defineComponent({
+  name: 'SharingTab',
+  props: ['projectId', 'apiClient'],
+  setup({ projectId, apiClient }) {
   const visibility = ref('none');
   const acl = ref([]);
   const effectivePerms = ref([]);
@@ -112,10 +115,9 @@ function SharingTab({ projectId, apiClient }) {
     }
   };
 
-  // Initial load
-  loadSharing();
+  onMounted(loadSharing);
 
-  return h('div', { class: 'sharing-tab' }, [
+  return () => h('div', { class: 'sharing-tab' }, [
     // Visibility Selector
     h('section', { class: 'card' }, [
       h('h2', 'Visibility'),
@@ -250,12 +252,16 @@ function SharingTab({ projectId, apiClient }) {
       ]),
     ]),
   ]);
-}
+  },
+});
 
 /**
  * Project workspace page
  */
-export function ProjectWorkspacePage(props) {
+export const ProjectWorkspacePage = defineComponent({
+  name: 'ProjectWorkspacePage',
+  props: ['projectId', 'apiClient'],
+  setup(props) {
   const { projectId, apiClient } = props;
   const currentTab = ref('overview');
   const project = ref(null);
@@ -267,17 +273,7 @@ export function ProjectWorkspacePage(props) {
     loading.value = true;
     error.value = null;
     try {
-      const response = await fetch(`/api/v1/projects/${projectId}`, {
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.message || 'Failed to load project');
-      }
-
-      const data = await response.json();
-      project.value = data;
+      project.value = await apiClient.get('/projects/' + encodeURIComponent(projectId));
     } catch (err) {
       error.value = err.message;
       console.error('Failed to load project:', err);
@@ -292,6 +288,12 @@ export function ProjectWorkspacePage(props) {
       return h('div', { class: 'p-4 text-gray-600' }, 'Loading...');
     }
 
+    if (error.value) {
+      return h('div', { class: 'p-4' }, [
+        h('p', { role: 'alert' }, error.value),
+        h('button', { type: 'button', onClick: loadProject }, 'Retry'),
+      ]);
+    }
     if (!project.value) {
       return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
     }
@@ -300,6 +302,7 @@ export function ProjectWorkspacePage(props) {
       h('div', { class: 'mb-8' }, [
         h('h2', { class: 'text-2xl font-bold text-gray-900 mb-4' }, project.value.title),
         project.value.description && h('p', { class: 'text-gray-600 mb-4' }, project.value.description),
+        project.value.objectives && h('p', { class: 'text-gray-600 mb-4' }, project.value.objectives),
         project.value.research_questions && h('p', { class: 'text-gray-600' }, project.value.research_questions),
       ]),
 
@@ -311,7 +314,7 @@ export function ProjectWorkspacePage(props) {
           ]),
           h('div', [
             h('p', { class: 'text-sm text-gray-600' }, 'State'),
-            h('p', { class: 'text-lg font-semibold text-gray-900' }, project.value.state),
+            h('p', { class: 'text-lg font-semibold text-gray-900' }, project.value.state_code),
           ]),
           h('div', [
             h('p', { class: 'text-sm text-gray-600' }, 'Created'),
@@ -326,10 +329,7 @@ export function ProjectWorkspacePage(props) {
     ]);
   };
 
-  // Load project on initial render
-  if (project.value === null && !loading.value) {
-    loadProject();
-  }
+  onMounted(loadProject);
 
   // Render history/settings tab
   const renderHistorySettingsTab = () => {
@@ -337,8 +337,8 @@ export function ProjectWorkspacePage(props) {
       return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
     }
 
-    const isArchived = project.value.state === 'archived';
-    const isDeleting = project.value.state === 'deleting';
+    const isArchived = project.value.state_code === 'archived';
+    const isDeleting = project.value.state_code === 'deleting';
 
     return h('div', { class: 'history-settings-tab' }, [
       h('h3', { class: 'text-xl font-bold text-gray-900 mb-6' }, 'Project Actions'),
@@ -436,7 +436,7 @@ export function ProjectWorkspacePage(props) {
     }
   };
 
-  return h('div', { class: 'project-workspace' }, [
+  return () => h('div', { class: 'project-workspace' }, [
     // Tab Navigation
     h('nav', { class: 'tabs' }, [
       h('button', {
@@ -456,10 +456,11 @@ export function ProjectWorkspacePage(props) {
     // Tab Content
     h('div', { class: 'tab-content' }, [
       currentTab.value === 'overview' && renderOverviewTab(),
-      currentTab.value === 'sharing' && SharingTab({ projectId, apiClient }),
+      currentTab.value === 'sharing' && h(SharingTab, { projectId, apiClient }),
       currentTab.value === 'history' && renderHistorySettingsTab(),
     ]),
   ]);
-}
+  },
+});
 
 export default ProjectWorkspacePage;

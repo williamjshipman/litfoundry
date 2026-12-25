@@ -43,10 +43,11 @@ def test_fetch_vendor_script_exists():
 def test_fetch_vendor_verify_mode():
     """Test that fetch_vendor.py can run in verify mode."""
     import subprocess
+    import sys
 
     result = subprocess.run(
         [
-            "python",
+            sys.executable,
             "scripts/fetch_vendor.py",
             "verify",
         ],
@@ -55,6 +56,6 @@ def test_fetch_vendor_verify_mode():
         cwd=Path(__file__).parent.parent,
     )
 
-    # It should run without raising an exception
-    # (may fail if vendor files aren't downloaded, but that's expected)
-    assert result.returncode in [0, 1]
+    # The pinned vendor assets ship in the repository; verification failures
+    # must fail CI rather than being silently accepted.
+    assert result.returncode == 0, result.stdout + result.stderr

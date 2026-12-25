@@ -43,6 +43,10 @@ jobs:
       - name: Type check with mypy
         run: uv run mypy src/litfoundry/
 
+      - name: Install Playwright Chromium
+        if: matrix.os == 'ubuntu-latest'
+        run: uv run --locked playwright install --with-deps chromium
+
       - name: Test with pytest
         run: uv run pytest tests/ --cov=litfoundry --cov-report=term-missing
 

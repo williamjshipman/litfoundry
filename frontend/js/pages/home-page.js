@@ -6,6 +6,7 @@
 
 import { h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 import { LoadingComponent, EmptyComponent, ErrorComponent } from '../components.js';
+import { apiClient } from '../api-client.js';
 
 export default {
   name: 'HomePage',
@@ -23,19 +24,26 @@ export default {
       loading.value = true;
       error.value = null;
       try {
-        const response = await fetch('/api/v1/projects', {
-          credentials: 'include',
-        });
-
-        if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.message || 'Failed to load projects');
-        }
-
-        const data = await response.json();
-        projects.value = data.items || [];
+        // Fetch all discoverable projects so grouping and local filters never
+        // omit projects beyond the catalogue's default page size.
+        const loaded = new Map();
+        const seenCursors = new Set();
+        let cursor = null;
+        do {
+          const params = cursor ? { cursor } : {};
+          const data = await apiClient.get('/projects', { params });
+          for (const project of data.items || []) {
+            loaded.set(project.id, project);
+          }
+          cursor = data.next_cursor ?? data.pagination?.next_cursor ?? null;
+          if (cursor && seenCursors.has(cursor)) {
+            throw new Error('Project pagination returned a repeated cursor');
+          }
+          if (cursor) seenCursors.add(cursor);
+        } while (cursor);
+        projects.value = Array.from(loaded.values());
       } catch (err) {
-        error.value = err.message;
+        error.value = err.requestId ? err.message + ' (Reference: ' + err.requestId + ')' : err.message;
         console.error('Failed to load projects:', err);
       } finally {
         loading.value = false;
@@ -52,8 +60,12 @@ export default {
     /**
      * Navigate to project
      */
-    const openProject = (projectId) => {
-      window.history.pushState(null, '', `/projects/${projectId}`);
+    const openProject = (event, path) => {
+      // Keep native link behavior (new tab, copy link, keyboard activation).
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+          event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      window.history.pushState(null, '', path);
       window.dispatchEvent(new PopStateEvent('popstate'));
     };
 
@@ -71,14 +83,14 @@ export default {
     const filteredProjects = () => {
       return projects.value.filter(p => {
         // Filter by state
-        if (filterState.value === 'active' && p.state === 'archived') return false;
-        if (filterState.value === 'archived' && p.state !== 'archived') return false;
+        if (filterState.value === 'active' && p.state_code === 'archived') return false;
+        if (filterState.value === 'archived' && p.state_code !== 'archived') return false;
 
         // Filter by text
         if (filterText.value) {
           const query = filterText.value.toLowerCase();
           return (
-            p.title.toLowerCase().includes(query) ||
+            (p.title || '').toLowerCase().includes(query) ||
             (p.description && p.description.toLowerCase().includes(query))
           );
         }
@@ -113,22 +125,25 @@ export default {
      * Render a project card
      */
     const renderProjectCard = (project) => {
-      return h('div', {
+      const path = '/projects/' + encodeURIComponent(project.id);
+      return h('a', {
+        key: project.id,
+        href: path,
         class: 'project-card border border-gray-300 rounded-lg p-4 hover:shadow-lg cursor-pointer',
-        onClick: () => openProject(project.id),
+        onClick: (event) => openProject(event, path),
       }, [
         h('div', { class: 'flex justify-between items-start' }, [
           h('div', { class: 'flex-1' }, [
-            h('h3', { class: 'text-lg font-semibold text-gray-900' }, project.title),
+            h('h3', { class: 'text-lg font-semibold text-gray-900' }, project.title || 'Untitled project'),
             project.description && h('p', { class: 'text-sm text-gray-600 mt-1' }, project.description),
           ]),
-          project.state === 'archived' && h('span', {
+          project.state_code === 'archived' && h('span', {
             class: 'px-2 py-1 text-xs font-medium bg-gray-200 text-gray-700 rounded',
           }, 'Archived'),
         ]),
         h('div', { class: 'flex justify-between items-center mt-4 text-xs text-gray-500' }, [
           h('span', `Owner: ${project.owner_name || 'Unknown'}`),
-          h('span', new Date(project.updated_at || project.created_at).toLocaleDateString()),
+          (project.updated_at || project.created_at) && h('span', new Date(project.updated_at || project.created_at).toLocaleDateString()),
         ]),
       ]);
     };
@@ -171,7 +186,9 @@ export default {
     const renderEmpty = () => {
       return EmptyComponent({
         title: 'No projects found',
-        message: 'Create your first project to get started',
+        message: projects.value.length === 0
+          ? 'Create your first project to get started'
+          : 'Try changing the search text or filters',
       });
     };
 
@@ -213,13 +230,14 @@ export default {
             h('input', {
               type: 'text',
               placeholder: 'Search projects...',
+              'aria-label': 'Search projects',
               value: filterText.value,
               onInput: (e) => { filterText.value = e.target.value; },
               class: 'w-full px-4 py-2 border border-gray-300 rounded',
             }),
           ]),
           h('div', { class: 'flex gap-2' }, [
-            ['all', 'Active', 'archived'].map(state => {
+            ['all', 'active', 'archived'].map(state => {
               const label = state === 'all' ? 'All' : state === 'active' ? 'Active' : 'Archived';
               return h('button', {
                 class: `px-4 py-2 rounded ${
@@ -227,6 +245,7 @@ export default {
                     ? 'bg-blue-600 text-white'
                     : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
                 }`,
+                'aria-pressed': filterState.value === state,
                 onClick: () => { filterState.value = state; },
               }, label);
             }),

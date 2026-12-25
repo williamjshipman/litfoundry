@@ -57,10 +57,28 @@ def test_json_encoder_datetime(app):
     assert "Z" in result
 
 
-def test_payload_too_large_handler_invoked(app):
-    """Test that the 413 handler is properly configured."""
-    # Verify that the error handler is registered
-    assert 413 in app.error_handler_spec[None]
+def test_payload_too_large_handler_invoked(app, client):
+    """An oversized request returns the standard API 413 error envelope."""
+    from flask import request
+
+    app.config["MAX_CONTENT_LENGTH"] = 64
+
+    @app.post("/api/v1/test-request-size")
+    def test_request_size_endpoint():
+        return {"length": len(request.get_data())}
+
+    headers = {"Origin": "http://localhost"}
+    normal_response = client.post("/api/v1/test-request-size", data=b"x" * 32, headers=headers)
+    assert normal_response.status_code == 200
+    assert normal_response.get_json() == {"length": 32}
+
+    oversized_response = client.post("/api/v1/test-request-size", data=b"x" * 65, headers=headers)
+    assert oversized_response.status_code == 413
+    data = oversized_response.get_json()
+    assert data["code"] == "PAYLOAD_TOO_LARGE"
+    assert isinstance(data["message"], str) and data["message"].strip()
+    assert data["request_id"] == oversized_response.headers["X-Request-ID"]
+    uuid.UUID(data["request_id"])
 
 
 def test_uuid_in_response(client):

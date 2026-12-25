@@ -3,8 +3,8 @@
  * Collects project title, aims, and research questions, then creates the project.
  */
 
-import { h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
-import { LoadingComponent, EmptyComponent, ErrorComponent } from '../components.js';
+import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { apiClient } from '../api-client.js';
 
 export default {
   name: 'NewProjectPage',
@@ -34,35 +34,25 @@ export default {
       error.value = null;
       
       try {
-        const response = await fetch('/api/v1/projects', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            title: title.value,
-            description: aims.value,
-            research_questions: researchQuestions.value,
-          }),
+        const data = await apiClient.post('/projects', {
+          title: title.value.trim(),
+          objectives: aims.value,
+          research_questions: researchQuestions.value,
         });
 
-        if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.message || 'Failed to create project');
+        if (!data.id || data.state_code !== 'ready') {
+          throw new Error('Project provisioning did not return a ready project');
         }
-
-        const data = await response.json();
         createdProjectId.value = data.id;
         step.value = 'created';
         
         // Navigate to the project after a brief delay
         setTimeout(() => {
-          window.history.pushState(null, '', `/projects/${data.id}`);
+          window.history.pushState(null, '', '/projects/' + encodeURIComponent(data.id));
           window.dispatchEvent(new PopStateEvent('popstate'));
         }, 1000);
       } catch (err) {
-        error.value = err.message;
+        error.value = err.requestId ? err.message + ' (Reference: ' + err.requestId + ')' : err.message;
         console.error('Failed to create project:', err);
       } finally {
         loading.value = false;
@@ -87,8 +77,9 @@ export default {
           
           // Title field
           h('div', { class: 'mb-6' }, [
-            h('label', { class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Project Title *'),
+            h('label', { for: 'project-title', class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Project Title *'),
             h('input', {
+              id: 'project-title',
               type: 'text',
               placeholder: 'e.g., Systematic Review of Digital Twins in Manufacturing',
               value: title.value,
@@ -100,8 +91,9 @@ export default {
 
           // Aims field
           h('div', { class: 'mb-6' }, [
-            h('label', { class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Aims and Objectives'),
+            h('label', { for: 'project-objectives', class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Aims and Objectives'),
             h('textarea', {
+              id: 'project-objectives',
               placeholder: 'Describe the aims and objectives of this research...',
               value: aims.value,
               onInput: (e) => { aims.value = e.target.value; },
@@ -113,8 +105,9 @@ export default {
 
           // Research questions field
           h('div', { class: 'mb-6' }, [
-            h('label', { class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Research Questions'),
+            h('label', { for: 'project-questions', class: 'block text-sm font-medium text-gray-700 mb-2' }, 'Research Questions'),
             h('textarea', {
+              id: 'project-questions',
               placeholder: 'List the research questions that will guide this review...',
               value: researchQuestions.value,
               onInput: (e) => { researchQuestions.value = e.target.value; },

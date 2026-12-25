@@ -1,18 +1,37 @@
 """Project API endpoints."""
 
+import shutil
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from time import time
 from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
-from sqlalchemy import or_
+from flask_jwt_extended.exceptions import CSRFError
+from sqlalchemy import and_, func, or_, text
 from sqlalchemy.orm import scoped_session
 
-from litfoundry.api.errors import ApiError
-from litfoundry.api.pagination import parse_pagination_params
+from litfoundry.api.errors import ApiError, catalogue_unavailable_error, get_or_create_request_id
+from litfoundry.api.pagination import (
+    create_etag,
+    parse_pagination_params,
+    sign_cursor,
+    verify_cursor,
+)
 from litfoundry.auth.authorization import AccessLevel, authorize, project_permission
 from litfoundry.catalog.models import AuditEvent, ProjectACL, ProjectDirectory, User
+from litfoundry.filesystem import validate_contained_path
+from litfoundry.project_files import StagedProvisioning
+from litfoundry.project_manifest import ProjectManifest
+from litfoundry.project_migrations import (
+    create_project_database,
+    create_project_engine,
+    get_latest_project_schema_version,
+    get_project_schema_version,
+)
 
 bp = Blueprint("projects", __name__, url_prefix="/api/v1/projects")
 
@@ -87,94 +106,152 @@ def log_admin_project_access(user_id: str, project_id: str):
         db_session.remove()
 
 
-@bp.route("", methods=["GET"])
-def list_projects():
-    """List projects accessible to the current user.
-
-    Returns projects that the user can discover (read access or higher).
-    Projects are filtered through the authorization service.
-
-    Returns:
-        {
-            "items": [
-                {
-                    "id": "uuid",
-                    "title": "Project Title",
-                    "owner_user_id": "uuid",
-                    "public_access": "none|viewer|editor",
-                    "state_code": "ready|archived",
-                    "created_at": "ISO8601",
-                    "updated_at": "ISO8601"
-                }
-            ],
-            "pagination": {
-                "offset": 0,
-                "limit": 20,
-                "total": 100
-            }
-        }
-
-    """
+def _authenticated_user_id() -> str:
+    """Verify the cookie JWT (including CSRF on unsafe methods)."""
     try:
         verify_jwt_in_request()
-        user_id = get_jwt_identity()
+        identity = get_jwt_identity()
+    except CSRFError:
+        raise ApiError(code="FORBIDDEN", status=403, message="CSRF verification failed") from None
     except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
+        raise ApiError(
+            code="UNAUTHENTICATED", status=401, message="Authentication required"
+        ) from None
+    if not isinstance(identity, str):
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+    return identity
 
+
+def _project_summary(
+    project: ProjectDirectory, owner_name: str, caller_id: str, acl_role: str | None = None
+) -> dict:
+    owned = project.owner_user_id == caller_id
+    return {
+        "id": project.id,
+        "title": project.title,
+        "owner_user_id": project.owner_user_id,
+        "owner_name": owner_name,
+        "is_owned": owned,
+        "is_shared": not owned and acl_role in ("viewer", "editor"),
+        "public_access": project.public_access,
+        "state_code": project.state_code,
+        "created_at": project.created_at,
+        "updated_at": project.updated_at,
+    }
+
+
+@bp.route("", methods=["GET"])
+def list_projects():
+    """List discoverable projects with stable cursor pagination and filtering."""
+    user_id = _authenticated_user_id()
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        # Get user
         user = db_session.query(User).filter_by(id=user_id).first()
-        if not user:
-            raise ApiError(code="UNAUTHORIZED", status=401, message="User not found")
-
-        # Get pagination parameters
-        pagination = parse_pagination_params(request.args)
-        offset = 0  # For now, not using cursor-based pagination
-        limit = pagination.limit
-
-        # Query all projects in catalogue
-        all_projects = db_session.query(ProjectDirectory).all()
-
-        # Filter through authorization service
-        accessible_projects = []
-        for project in all_projects:
-            decision = authorize(user, project.id, db_session)
-            # User must be able to read (discover) the project
-            if decision.level in [
-                AccessLevel.VIEWER,
-                AccessLevel.EDITOR,
-                AccessLevel.OWNER,
-                AccessLevel.ADMIN,
-            ]:
-                accessible_projects.append(project)
-
-        # Apply pagination
-        total_count = len(accessible_projects)
-        paginated_projects = accessible_projects[offset : offset + limit]
-
-        # Build response
-        items = []
-        for project in paginated_projects:
-            items.append(
-                {
-                    "id": project.id,
-                    "title": project.title,
-                    "owner_user_id": project.owner_user_id,
-                    "public_access": project.public_access,
-                    "state_code": project.state_code,
-                    "created_at": project.created_at.isoformat(),
-                    "updated_at": project.updated_at.isoformat(),
-                }
+        if not user or not user.active:
+            raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+        if user.must_change_password:
+            raise ApiError(
+                code="FORBIDDEN",
+                status=403,
+                message="Password change required",
+                details={"detail": "PASSWORD_CHANGE_REQUIRED"},
             )
 
+        pagination = parse_pagination_params(request.args)
+        ownership = request.args.get("ownership", "all")
+        state = request.args.get("state", "all")
+        title = request.args.get("q", "").strip()
+        if ownership not in ("all", "owned", "shared", "other"):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid ownership filter")
+        if state not in (
+            "all",
+            "active",
+            "ready",
+            "archived",
+            "provisioning",
+            "deleting",
+            "quarantined",
+            "error",
+        ):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid state filter")
+        filters = {"user_id": user_id, "ownership": ownership, "state": state, "q": title}
+        last_id = None
+        if pagination.cursor is not None:
+            cursor = verify_cursor(pagination.cursor)
+            if (
+                cursor is None
+                or cursor.get("filters") != filters
+                or not isinstance(cursor.get("last_id"), str)
+            ):
+                raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid cursor")
+            last_id = cursor["last_id"]
+
+        # Apply the authorization service's resolution order in SQL before paging:
+        # admin, owner, explicit grant/deny, then public visibility.
+        query = (
+            db_session.query(ProjectDirectory, User.username, ProjectACL.role)
+            .join(User, User.id == ProjectDirectory.owner_user_id)
+            .outerjoin(
+                ProjectACL,
+                and_(ProjectACL.project_id == ProjectDirectory.id, ProjectACL.user_id == user_id),
+            )
+        )
+        owned = ProjectDirectory.owner_user_id == user_id
+        explicit_grant = ProjectACL.role.in_(("viewer", "editor"))
+        no_acl = ProjectACL.role.is_(None)
+        if user.role != "admin":
+            query = query.filter(
+                or_(
+                    owned,
+                    explicit_grant,
+                    and_(
+                        no_acl,
+                        ProjectDirectory.public_access.in_(
+                            ("viewer", "editor"),
+                        ),
+                    ),
+                )
+            )
+        if ownership == "owned":
+            query = query.filter(owned)
+        elif ownership == "shared":
+            query = query.filter(~owned, explicit_grant)
+        elif ownership == "other":
+            query = query.filter(~owned, or_(no_acl, ~explicit_grant))
+        if state == "active":
+            query = query.filter(ProjectDirectory.state_code != "archived")
+        elif state != "all":
+            query = query.filter(ProjectDirectory.state_code == state)
+        if title:
+            query = query.filter(
+                func.lower(ProjectDirectory.title).contains(title.lower(), autoescape=True)
+            )
+
+        total_count = query.count()
+        offset = query.filter(ProjectDirectory.id <= last_id).count() if last_id else 0
+        if last_id:
+            query = query.filter(ProjectDirectory.id > last_id)
+
+        # Fetch one extra row to detect a next page without returning it.
+        limit = pagination.limit
+        rows = query.order_by(ProjectDirectory.id).limit(limit + 1).all()
+        page = rows[:limit]
+        next_cursor = (
+            sign_cursor({"filters": filters, "last_id": page[-1][0].id})
+            if len(rows) > limit
+            else None
+        )
         return jsonify(
             {
-                "items": items,
+                "items": [
+                    _project_summary(project, name, user_id, role) for project, name, role in page
+                ],
+                "next_cursor": next_cursor,
                 "pagination": {
                     "offset": offset,
                     "limit": limit,
                     "total": total_count,
+                    "next_cursor": next_cursor,
                 },
             }
         )
@@ -182,45 +259,201 @@ def list_projects():
         db_session.remove()
 
 
+@bp.route("", methods=["POST"])
+def create_project():
+    """Provision a private project owned by the authenticated caller."""
+    user_id = _authenticated_user_id()
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        user = db_session.query(User).filter_by(id=user_id).first()
+        if not user or not user.active:
+            raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+        if user.must_change_password:
+            raise ApiError(
+                code="FORBIDDEN",
+                status=403,
+                message="Password change required",
+                details={"detail": "PASSWORD_CHANGE_REQUIRED"},
+            )
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Expected a JSON object")
+        title = data.get("title")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 512:
+            raise ApiError(
+                code="VALIDATION_ERROR",
+                status=400,
+                message="Title must contain 1 to 512 characters",
+            )
+        title = title.strip()
+        metadata = {}
+        for field in ("description", "objectives", "research_questions"):
+            value = data.get(field)
+            if value is not None and not isinstance(value, str):
+                raise ApiError(code="VALIDATION_ERROR", status=400, message=f"{field} must be text")
+            metadata[field] = value
+
+        root = current_app.config.get("DATA_ROOT")
+        if not root:
+            raise catalogue_unavailable_error()
+        data_root = Path(root).resolve()
+        project_id = str(uuid4())
+        relative_path = Path("projects") / project_id
+        created_folder = None
+        version = get_latest_project_schema_version()
+        now = datetime.now(timezone.utc)
+        try:
+            # Validate both generated destinations before any writes, including symlinks.
+            validate_contained_path(data_root, Path("projects") / f".staging-{project_id}")
+            validate_contained_path(data_root, relative_path)
+            if version < 1:
+                raise RuntimeError("Project migrations are missing")
+            staging = StagedProvisioning.create_staging_folder(data_root, project_id)
+            created_folder = staging
+            StagedProvisioning.create_project_subdirectories(staging)
+            create_project_database(staging)
+            if get_project_schema_version(staging) != version:
+                raise RuntimeError("Project schema not current after migration")
+            engine = create_project_engine(staging)
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("""INSERT INTO project_info
+                        (id, title, description, objectives, research_questions, revision,
+                         created_at, updated_at)
+                        VALUES (:id, :title, :description, :objectives, :research_questions,
+                                1, :now, :now)"""),
+                        {"id": project_id, "title": title, "now": now, **metadata},
+                    )
+            finally:
+                engine.dispose()
+            ProjectManifest.create_manifest(staging, project_id, version)
+
+            # Keep provisioning state uncommitted. Publish the ready folder before
+            # committing the catalogue entry; a failure rolls both back.
+            project = ProjectDirectory(
+                id=project_id,
+                relative_path=relative_path.as_posix(),
+                owner_user_id=user_id,
+                public_access="none",
+                state_code="provisioning",
+                project_schema_version=version,
+                title=title,
+                created_at=now,
+                updated_at=now,
+            )
+            db_session.add(project)
+            db_session.flush()
+            created_folder = StagedProvisioning.commit_staging_folder(data_root, project_id)
+            project.state_code = "ready"
+            db_session.add(
+                AuditEvent(
+                    id=str(uuid4()),
+                    actor_user_id=user_id,
+                    action="project_created",
+                    resource_type="project",
+                    resource_id=project_id,
+                    details=None,
+                    status="success",
+                    error_message=None,
+                    request_id=get_or_create_request_id(),
+                    ip_address=request.remote_addr or "unknown",
+                    created_at=now,
+                )
+            )
+            response = jsonify(
+                {**_project_summary(project, user.username, user_id), **metadata, "revision": 1}
+            )
+            response.headers["ETag"] = create_etag(1)
+            response.headers["Location"] = f"/api/v1/projects/{project_id}"
+            db_session.commit()
+        except Exception as exc:
+            db_session.rollback()
+            if created_folder is not None:
+                # Remove only the staging/final folder successfully allocated by
+                # this request, never a pre-existing collision or a symlink escape.
+                try:
+                    relative_created = created_folder.relative_to(data_root)
+                    resolved = validate_contained_path(data_root, relative_created)
+                    if not created_folder.is_symlink() and resolved.is_dir():
+                        shutil.rmtree(resolved)
+                except (OSError, ValueError):
+                    current_app.logger.exception("Failed to clean project provisioning folder")
+            current_app.logger.exception("Project provisioning failed")
+            raise ApiError(
+                code="INTERNAL_ERROR", status=500, message="Failed to create project"
+            ) from exc
+        return response, 201
+    finally:
+        db_session.remove()
+
+
 @bp.route("/<project_id>", methods=["GET"])
 @project_permission(AccessLevel.VIEWER)
 def get_project(project_id: str):
-    """Get a specific project.
-
-    Returns project metadata and logs admin access if applicable.
-
-    Returns:
-        {
-            "id": "uuid",
-            "title": "Project Title",
-            "owner_user_id": "uuid",
-            "public_access": "none|viewer|editor",
-            "state_code": "ready|archived",
-            "created_at": "ISO8601",
-            "updated_at": "ISO8601"
-        }
-
-    """
-    # Log admin access
+    """Get a project's current overview from the catalogue and project database."""
+    user = getattr(request, "project_user", None)
+    if not isinstance(user, User):
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+    if user.must_change_password:
+        raise ApiError(
+            code="FORBIDDEN",
+            status=403,
+            message="Password change required",
+            details={"detail": "PASSWORD_CHANGE_REQUIRED"},
+        )
     log_admin_project_access(get_jwt_identity(), project_id)
-
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
         project = db_session.query(ProjectDirectory).filter_by(id=project_id).first()
         if not project:
             raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+        if project.state_code not in ("ready", "archived") or (
+            project.project_schema_version != get_latest_project_schema_version()
+        ):
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable",
+                details={"detail": "PROJECT_UNAVAILABLE"},
+            )
 
-        return jsonify(
+        try:
+            root = Path(current_app.config["DATA_ROOT"])
+            path = validate_contained_path(root, Path(project.relative_path) / "project.sqlite")
+            # Read-only: opening the workspace must never recreate a missing database.
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT description, objectives, research_questions, revision "
+                    "FROM project_info WHERE id = ?",
+                    (project_id,),
+                ).fetchone()
+            if row is None:
+                raise ValueError("Project metadata not found")
+        except (OSError, ValueError, sqlite3.Error) as e:
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable",
+                details={"detail": "PROJECT_UNAVAILABLE"},
+            ) from e
+        user_id = get_jwt_identity()
+        role = (
+            db_session.query(ProjectACL.role)
+            .filter_by(user_id=user_id, project_id=project.id)
+            .scalar()
+        )
+        response = jsonify(
             {
-                "id": project.id,
-                "title": project.title,
-                "owner_user_id": project.owner_user_id,
-                "public_access": project.public_access,
-                "state_code": project.state_code,
-                "created_at": project.created_at.isoformat(),
-                "updated_at": project.updated_at.isoformat(),
+                **_project_summary(project, project.owner.username, user_id, role),
+                "description": row[0],
+                "objectives": row[1],
+                "research_questions": row[2],
+                "revision": row[3],
             }
         )
+        response.headers["ETag"] = create_etag(row[3])
+        return response
     finally:
         db_session.remove()
 

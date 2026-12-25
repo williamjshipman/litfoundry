@@ -10,6 +10,7 @@ import { apiClient } from '/frontend/js/api-client.js';
 import HomePage from '/frontend/js/pages/home-page.js';
 import SignInPage from '/frontend/js/pages/sign-in-page.js';
 import NewProjectPage from '/frontend/js/pages/new-project-page.js';
+import AboutPage from '/frontend/js/pages/about-page.js';
 import { ProjectWorkspacePage } from '/frontend/js/pages/project-workspace-page.js';
 
 /**
@@ -33,6 +34,8 @@ const RouterComponent = defineComponent({
       
       if (path === '/') {
         component = HomePage;
+      } else if (path === '/about') {
+        component = AboutPage;
       } else if (path === '/sign-in') {
         component = SignInPage;
       } else if (path === '/projects/new') {
@@ -74,7 +77,7 @@ const RouterComponent = defineComponent({
       
       // Check if it's a Vue component with setup
       if (Component.setup) {
-        return h(Component, routeParams.value);
+        return h(Component, { ...routeParams.value, key: currentRoute.value });
       }
       
       // Otherwise it's a function component
@@ -91,6 +94,17 @@ function AppShell() {
     h('header', { class: 'navbar border-b border-gray-200 shadow' }, [
       h('div', { class: 'max-w-7xl mx-auto px-4 py-4' }, [
         h('h1', { class: 'text-2xl font-bold text-gray-900' }, 'LitFoundry'),
+        h('p', { class: 'text-sm text-gray-600' }, document.getElementById('app')?.dataset.productTagline),
+        h('nav', { 'aria-label': 'Application' }, [
+          h('a', { href: '/about', class: 'router-link text-blue-600',
+            onClick: (event) => {
+              if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              window.history.pushState(null, '', '/about');
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            },
+          }, 'About'),
+        ]),
       ]),
     ]),
     h('main', { class: 'main-content max-w-7xl mx-auto px-4 py-6' }, [

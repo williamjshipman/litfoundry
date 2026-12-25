@@ -57,7 +57,18 @@ export default {
         });
 
         if (response.ok) {
-          window.location.href = '/dashboard';
+          const requested = new URLSearchParams(window.location.search).get('return_to') || '/';
+          let returnPath = '/';
+          try {
+            const destination = new URL(requested, window.location.origin);
+            if (requested.startsWith('/') && destination.origin === window.location.origin &&
+                destination.pathname !== '/sign-in') {
+              returnPath = destination.pathname + destination.search + destination.hash;
+            }
+          } catch {
+            // Invalid or external return paths always fall back to Home.
+          }
+          window.location.href = returnPath;
         } else {
           const data = await response.json();
           error.value = data.message || 'Sign-in failed';

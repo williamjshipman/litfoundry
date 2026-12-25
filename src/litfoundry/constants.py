@@ -12,6 +12,10 @@ class ProductConstants:
     )
     VERSION = "1.0.0"
     LICENSE = "GNU GPL v3"
+    ADMIN_DISCLOSURE = (
+        "The administrator can read and change every project "
+        "and, through the server host and full backups, all stored data and credentials."
+    )
 
     # Process names
     SERVER_PROCESS_NAME = "litfoundry-server"
@@ -20,14 +24,10 @@ class ProductConstants:
     @classmethod
     def get_about_text(cls) -> str:
         """Get the About screen text with license and administrator trust disclosure."""
-        admin_disclosure = (
-            "Administrator Disclosure: The administrator can read and change every project "
-            "and, through the server host and full backups, all stored data and credentials."
-        )
         return (
             f"{cls.NAME}\n"
             f"{cls.TAGLINE}\n\n"
             f"Version {cls.VERSION}\n"
             f"License: {cls.LICENSE}\n\n"
-            f"{admin_disclosure}"
+            f"Administrator Disclosure: {cls.ADMIN_DISCLOSURE}"
         )

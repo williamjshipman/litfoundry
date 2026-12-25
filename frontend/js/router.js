@@ -141,9 +141,11 @@ export class Router {
     // Render component
     const container = document.getElementById('router-view');
     if (container) {
-      const component = route.component;
-      // For now, just show a message
-      container.innerHTML = `<div class="p-4">${route.path}</div>`;
+      // Render route text without parsing markup.
+      const label = document.createElement('div');
+      label.className = 'p-4';
+      label.textContent = route.path;
+      container.replaceChildren(label);
     }
   }
 
