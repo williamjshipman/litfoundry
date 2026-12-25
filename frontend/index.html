@@ -7,7 +7,13 @@
     <link rel="stylesheet" href="/frontend/css/app.css">
 </head>
 <body>
-    <div id="app"></div>
+    <div id="app"
+         data-product-name="{{ product_name }}"
+         data-product-tagline="{{ product_tagline }}"
+         data-product-description="{{ product_description }}"
+         data-product-version="{{ product_version }}"
+         data-product-license="{{ product_license }}"
+         data-product-admin-disclosure="{{ product_admin_disclosure }}"></div>
     <script src="/frontend/vendor/axios.min.js"></script>
     <script src="/frontend/vendor/echarts.min.js"></script>
     <script type="module" src="/frontend/js/main.js"></script>

@@ -21,3 +21,14 @@ body {
   min-height: 100vh;
   background: white;
 }
+
+/* Native project links preserve keyboard activation and visible focus. */
+.project-card {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+}
+.project-card:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 3px;
+}

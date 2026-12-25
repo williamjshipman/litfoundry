@@ -55,8 +55,8 @@ def parse_pagination_params(query_args: dict) -> PaginationParams:
 def sign_cursor(data: dict) -> str:
     """Sign and encode a cursor object."""
     payload = json.dumps(data, separators=(",", ":"), sort_keys=True)
-    # Use app secret key for signing
-    secret = current_app.config.get("SECRET_KEY")
+    # The installed app may have only its persisted JWT signing key.
+    secret = current_app.config.get("SECRET_KEY") or current_app.config.get("JWT_SECRET_KEY")
     if not secret:
         raise ValueError("SECRET_KEY not configured")
 
@@ -64,7 +64,9 @@ def sign_cursor(data: dict) -> str:
     if isinstance(secret, str):
         secret = secret.encode()
 
-    signature = hmac.new(secret, payload.encode(), hashlib.sha256).digest()
+    signature = hmac.new(
+        secret, b"litfoundry-cursor-v1:" + payload.encode(), hashlib.sha256
+    ).digest()
     # Combine payload and signature, then base64 encode
     combined = payload.encode() + b"|" + signature
     return base64.urlsafe_b64encode(combined).decode().rstrip("=")
@@ -73,18 +75,19 @@ def sign_cursor(data: dict) -> str:
 def verify_cursor(cursor: str) -> Optional[dict]:
     """Verify and decode a cursor, return None if tampered."""
     try:
-        # Add back padding if needed
-        padding = 4 - (len(cursor) % 4)
-        if padding != 4:
-            cursor = cursor + ("=" * padding)
-
-        combined = base64.urlsafe_b64decode(cursor)
-        parts = combined.rsplit(b"|", 1)
-        if len(parts) != 2:
+        combined = base64.b64decode(
+            cursor + ("=" * (-len(cursor) % 4)), altchars=b"-_", validate=True
+        )
+        # Reject non-canonical encodings and split at the fixed-width signature.
+        # A SHA-256 digest may itself contain the delimiter byte.
+        if (
+            base64.urlsafe_b64encode(combined).decode().rstrip("=") != cursor
+            or len(combined) <= 33
+            or combined[-33] != ord("|")
+        ):
             return None
-
-        payload, signature = parts
-        secret = current_app.config.get("SECRET_KEY")
+        payload, signature = combined[:-33], combined[-32:]
+        secret = current_app.config.get("SECRET_KEY") or current_app.config.get("JWT_SECRET_KEY")
         if not secret:
             return None
 
@@ -92,7 +95,7 @@ def verify_cursor(cursor: str) -> Optional[dict]:
         if isinstance(secret, str):
             secret = secret.encode()
 
-        expected_sig = hmac.new(secret, payload, hashlib.sha256).digest()
+        expected_sig = hmac.new(secret, b"litfoundry-cursor-v1:" + payload, hashlib.sha256).digest()
         if not hmac.compare_digest(signature, expected_sig):
             return None
 

@@ -392,15 +392,98 @@ paths:
   /projects:
     get:
       summary: List accessible projects
+      description: Lists discoverable projects using an opaque, caller- and filter-bound cursor.
+      parameters:
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 500, default: 50}
+      - name: cursor
+        in: query
+        schema: {type: string}
+      - name: ownership
+        in: query
+        schema: {type: string, enum: [all, owned, shared, other], default: all}
+      - name: state
+        in: query
+        schema:
+          type: string
+          enum: [all, active, ready, archived, provisioning, deleting, quarantined, error]
+          default: all
+      - name: q
+        in: query
+        schema: {type: string}
+        description: Case-insensitive title-text filter
       responses:
         '200':
-          description: Projects
-        '403':
-          description: Access refused
+          description: A bounded page of discoverable projects
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                type: object
+                required: [items, next_cursor, pagination]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSummary'
+                  next_cursor: {type: [string, 'null']}
+                  pagination:
+                    type: object
+                    required: [offset, limit, total, next_cursor]
+                    properties:
+                      offset: {type: integer}
+                      limit: {type: integer}
+                      total: {type: integer}
+                      next_cursor: {type: [string, 'null']}
+        '400':
+          description: Invalid cursor or filter
+        '401':
+          description: Authentication required
+        '503':
+          description: Catalogue unavailable
+      security:
+      - cookieAuth: []
+    post:
+      summary: Create a private project owned by the caller
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: {type: string, minLength: 1, maxLength: 512}
+                description: {type: [string, 'null']}
+                objectives: {type: [string, 'null']}
+                research_questions: {type: [string, 'null']}
+      responses:
+        '201':
+          description: Project successfully provisioned in ready state
+          headers:
+            ETag:
+              schema: {type: string}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOverview'
+        '400':
+          description: Invalid project metadata
+        '401':
+          description: Authentication required
+        '403':
+          description: Invalid CSRF token or password change required
+        '500':
+          description: Project provisioning failed, with staging cleanup
+        '503':
+          description: Catalogue unavailable
       security:
       - cookieAuth: []
   /projects/{project_id}:
@@ -415,6 +498,15 @@ paths:
       responses:
         '200':
           description: Project metadata
+          headers:
+            ETag:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOverview'
+        '409':
+          description: Project unavailable
         '403':
           description: Access refused
           content:
@@ -578,6 +670,34 @@ components:
       in: cookie
       name: access_token_cookie
   schemas:
+    ProjectSummary:
+      type: object
+      required: [id, title, owner_user_id, owner_name, is_owned, is_shared, public_access, state_code, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: [string, 'null']}
+        owner_user_id: {type: string, format: uuid}
+        owner_name: {type: string}
+        is_owned: {type: boolean}
+        is_shared:
+          type: boolean
+          description: Explicit viewer or editor grant to the caller, not ownership or public access.
+        public_access: {type: string, enum: [none, viewer, editor]}
+        state_code:
+          type: string
+          enum: [ready, archived, provisioning, deleting, quarantined, error]
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ProjectOverview:
+      allOf:
+      - $ref: '#/components/schemas/ProjectSummary'
+      - type: object
+        required: [revision, description, objectives, research_questions]
+        properties:
+          revision: {type: integer, minimum: 1}
+          description: {type: [string, 'null']}
+          objectives: {type: [string, 'null']}
+          research_questions: {type: [string, 'null']}
     Error:
       type: object
       properties:

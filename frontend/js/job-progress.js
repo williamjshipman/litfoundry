@@ -5,7 +5,7 @@
  * Polls every 2-5 seconds, slower when page is hidden (Page Visibility API).
  */
 
-import { h, ref, computed, onMounted, onUnmounted } from 'vue';
+import { h, ref, computed, onMounted, onUnmounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
 export default {
   props: {

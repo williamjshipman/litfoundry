@@ -10,7 +10,9 @@ import logging
 import mimetypes
 from pathlib import Path
 
-from flask import abort, jsonify, make_response, request
+from flask import abort, jsonify, make_response, render_template_string, request
+
+from litfoundry.constants import ProductConstants
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,18 @@ def setup_frontend_routes(app):
 
     """
     frontend_root = _get_frontend_root()
+
+    def render_shell(index_path: Path) -> str:
+        """Populate escaped, public product metadata in the external-script-only shell."""
+        return render_template_string(
+            index_path.read_text(encoding="utf-8"),
+            product_name=ProductConstants.NAME,
+            product_tagline=ProductConstants.TAGLINE,
+            product_description=ProductConstants.DESCRIPTION,
+            product_version=app.config["LITFOUNDRY_VERSION"],
+            product_license=ProductConstants.LICENSE,
+            product_admin_disclosure=ProductConstants.ADMIN_DISCLOSURE,
+        )
 
     @app.route("/frontend/vendor/<path:filename>", methods=["GET"])
     def serve_vendor(filename):
@@ -142,7 +156,7 @@ def setup_frontend_routes(app):
         index_path = frontend_root / "index.html"
         if index_path.exists() and index_path.is_file():
             try:
-                content = index_path.read_text(encoding="utf-8")
+                content = render_shell(index_path)
                 response = make_response(content)
                 response.headers["Content-Type"] = "text/html; charset=utf-8"
                 # No cache for index.html (it may be updated)
@@ -204,7 +218,7 @@ def setup_frontend_routes(app):
 
         try:
             # Read file content directly and return (more compatible with Waitress)
-            content = index_path.read_text(encoding="utf-8")
+            content = render_shell(index_path)
             response = make_response(content)
             response.headers["Content-Type"] = "text/html; charset=utf-8"
             # index.html should not be cached (it may be updated with new asset links)

@@ -29,7 +29,7 @@ export class ApiError extends Error {
 export class ApiClient {
   constructor() {
     this.baseURL = '/api/v1';
-    this.csrfToken = this.getCSRFToken();
+    this.refreshRequest = null;
     this.instance = window.axios.create({
       baseURL: this.baseURL,
       withCredentials: true,
@@ -41,19 +41,30 @@ export class ApiClient {
   /**
    * Get CSRF token from DOM (set by server)
    */
-  getCSRFToken() {
-    // Look for meta tag or cookie
-    const meta = document.querySelector('meta[name="csrf-token"]');
-    if (meta) return meta.getAttribute('content');
+  getCSRFToken(refresh = false) {
+    const cookieName = refresh ? 'csrf_refresh_token' : 'csrf_access_token';
+    for (const cookie of document.cookie.split(';')) {
+      const [name, ...value] = cookie.trim().split('=');
+      if (name === cookieName) return decodeURIComponent(value.join('='));
+    }
 
-    // Look in cookies
-    const cookies = document.cookie.split('; ');
-    for (const cookie of cookies) {
-      const [name, value] = cookie.split('=');
-      if (name === 'csrf_token') return decodeURIComponent(value);
+    // Legacy deployments can provide the access CSRF value in a meta tag.
+    if (!refresh) {
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      if (meta) return meta.getAttribute('content');
+      for (const cookie of document.cookie.split(';')) {
+        const [name, ...value] = cookie.trim().split('=');
+        if (name === 'csrf_token') return decodeURIComponent(value.join('='));
+      }
     }
 
     return null;
+  }
+
+  redirectToSignIn() {
+    if (window.location.pathname === '/sign-in') return;
+    const returnPath = window.location.pathname + window.location.search;
+    window.location.href = '/sign-in?return_to=' + encodeURIComponent(returnPath);
   }
 
   /**
@@ -62,33 +73,52 @@ export class ApiClient {
   setupInterceptors() {
     // Request interceptor: add CSRF token
     this.instance.interceptors.request.use((config) => {
+      // Accept legacy callers that include the API prefix without duplicating it.
+      let path = config.url || '';
+      if (path.startsWith(this.baseURL + '/')) path = path.slice(this.baseURL.length);
+      if (!path.startsWith('/') || path.startsWith('//') ||
+          !new URL(this.baseURL + path, window.location.origin).pathname.startsWith(this.baseURL + '/')) {
+        throw new Error('API requests must target the same-origin API');
+      }
+      config.baseURL = this.baseURL;
+      config.url = path;
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(config.method.toUpperCase())) {
-        if (this.csrfToken) {
-          config.headers['X-CSRF-TOKEN'] = this.csrfToken;
+        const csrfToken = this.getCSRFToken(path === '/auth/refresh');
+        if (csrfToken) {
+          config.headers['X-CSRF-TOKEN'] = csrfToken;
+        } else {
+          delete config.headers['X-CSRF-TOKEN'];
         }
       }
       return config;
     });
 
-    // Response interceptor: handle errors and session refresh
+    // Response interceptor: handle errors and session refresh.
     this.instance.interceptors.response.use(
       (response) => response,
       async (error) => {
-        // Handle 401 (Unauthorized) with one refresh attempt
-        if (error.response?.status === 401 && !error.config._retried) {
-          error.config._retried = true;
+        const config = error.config;
+        if (error.response?.status === 401 && config && !config._skipAuthRefresh) {
+          if (config._retried) {
+            this.redirectToSignIn();
+            throw this.parseError(error);
+          }
 
+          config._retried = true;
           try {
-            // Attempt to refresh session
-            await this.instance.post('/auth/refresh');
-
-            // Retry original request
-            return this.instance(error.config);
+            // Coalesce concurrent 401s. A failing refresh must never recursively
+            // attempt to refresh itself.
+            if (!this.refreshRequest) {
+              this.refreshRequest = this.instance
+                .post('/auth/refresh', {}, { _skipAuthRefresh: true })
+                .finally(() => { this.refreshRequest = null; });
+            }
+            await this.refreshRequest;
           } catch (refreshError) {
-            // Refresh failed, redirect to sign-in
-            window.location.href = '/sign-in';
+            this.redirectToSignIn();
             throw this.parseError(refreshError);
           }
+          return this.instance(config);
         }
 
         throw this.parseError(error);
@@ -100,6 +130,7 @@ export class ApiClient {
    * Parse error response into ApiError
    */
   parseError(error) {
+    if (error instanceof ApiError) return error;
     if (error.response?.data) {
       const { code, message, request_id, details } = error.response.data;
       return new ApiError(

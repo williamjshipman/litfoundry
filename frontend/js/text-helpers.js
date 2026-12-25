@@ -14,7 +14,7 @@ import { h } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
  */
 export function text(text) {
   // Return plain string; Vue will escape it
-  return String(text || '');
+  return String(text ?? '');
 }
 
 /**
@@ -24,9 +24,15 @@ export function text(text) {
  * @returns {VNode} Vue render function node
  */
 export function safeLink(href, linkText) {
-  // Verify same-origin
-  if (!href.startsWith('/') && !href.startsWith(window.location.origin)) {
-    console.warn(`Cross-origin link blocked: ${href}`);
+  // Compare normalized origins, not string prefixes. Protocol-relative URLs,
+  // backslashes and lookalike hosts can otherwise bypass the origin check.
+  try {
+    const target = new URL(href, window.location.href);
+    if (target.origin !== window.location.origin ||
+        !['http:', 'https:'].includes(target.protocol)) {
+      return h('span', linkText);
+    }
+  } catch {
     return h('span', linkText);
   }
 
