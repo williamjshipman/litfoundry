@@ -25,6 +25,31 @@ info:
     - `PAYLOAD_TOO_LARGE` (413): Request body exceeds size limit
     - `INTERNAL_ERROR` (500): Unexpected server error
     - `MAINTENANCE_IN_PROGRESS` (503): Server is in maintenance mode
+    - `METHOD_NOT_ALLOWED` (405): Method not allowed
+    - `NOT_ACCEPTABLE` (406): Not acceptable
+    - `REQUEST_TIMEOUT` (408): Request timeout
+    - `GONE` (410): Gone
+    - `LENGTH_REQUIRED` (411): Length required
+    - `PRECONDITION_FAILED` (412): Precondition failed
+    - `URI_TOO_LONG` (414): Uri too long
+    - `UNSUPPORTED_MEDIA_TYPE` (415): Unsupported media type
+    - `REQUESTED_RANGE_NOT_SATISFIABLE` (416): Requested range not satisfiable
+    - `EXPECTATION_FAILED` (417): Expectation failed
+    - `IM_A_TEAPOT` (418): Im a teapot
+    - `MISDIRECTED_REQUEST` (421): Misdirected request
+    - `UNPROCESSABLE_ENTITY` (422): Unprocessable entity
+    - `LOCKED` (423): Locked
+    - `FAILED_DEPENDENCY` (424): Failed dependency
+    - `PRECONDITION_REQUIRED` (428): Precondition required
+    - `RATE_LIMITED` (429): Rate limited
+    - `REQUEST_HEADER_FIELDS_TOO_LARGE` (431): Request header fields too large
+    - `UNAVAILABLE_FOR_LEGAL_REASONS` (451): Unavailable for legal reasons
+    - `NOT_IMPLEMENTED` (501): Not implemented
+    - `BAD_GATEWAY` (502): Bad gateway
+    - `GATEWAY_TIMEOUT` (504): Gateway timeout
+    - `HTTP_VERSION_NOT_SUPPORTED` (505): Http version not supported
+
+    Other HTTP errors use the stable code `HTTP_<status>` (e.g. `HTTP_507`) with the same status. Protocol headers such as Allow, WWW-Authenticate, and Retry-After remain intact.
     
     # Pagination
     

@@ -51,8 +51,17 @@ dev = [
 [project.scripts]
 litfoundry = "litfoundry.cli:main"
 
+[tool.hatch.build]
+dev-mode-dirs = ["src"]
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/litfoundry"]
+only-include = ["src/litfoundry", "frontend", "migrations"]
+exclude = ["**/__pycache__/**", "**/*.pyc"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src/litfoundry" = "litfoundry"
+"frontend" = "litfoundry/frontend"
+"migrations" = "litfoundry/migrations"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

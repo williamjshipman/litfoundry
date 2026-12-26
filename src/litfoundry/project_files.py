@@ -11,6 +11,18 @@ class WriteOnceFileHelper:
     """Helper for writing files with write-once semantics and atomicity guarantees."""
 
     @staticmethod
+    def _publish(temp_path: str, target_path: Path) -> None:
+        """Publish a flushed file atomically without replacing another writer's file."""
+        if os.name == "nt":
+            # Windows rename fails if the destination already exists.
+            os.rename(temp_path, target_path)
+        else:
+            # POSIX rename would overwrite; linking atomically creates a new
+            # directory entry only if absent, then the temporary name can go.
+            os.link(temp_path, target_path)
+            os.unlink(temp_path)
+
+    @staticmethod
     def write_bytes(target_path: Path, data: bytes, project_path: Optional[Path] = None) -> None:
         """Write bytes to a file with write-once guarantees.
 
@@ -51,16 +63,17 @@ class WriteOnceFileHelper:
                 # Force data to disk
                 os.fsync(f.fileno())
 
-            # Atomically rename to final destination
-            # os.replace() is atomic on Windows and Unix
-            os.replace(temp_path, target_path)
+            # Atomically publish the complete file, without replacing a target.
+            WriteOnceFileHelper._publish(temp_path, target_path)
         except Exception as e:
             # Clean up temp file on failure
             try:
                 os.unlink(temp_path)
             except Exception:
                 pass
-            raise IOError(f"Failed to write file {target_path}: {e}")
+            if isinstance(e, FileExistsError):
+                raise
+            raise IOError(f"Failed to write file {target_path}: {e}") from e
 
     @staticmethod
     def write_text(
@@ -104,6 +117,9 @@ class WriteOnceFileHelper:
         """
         target_path = Path(target_path)
 
+        # Ensure the target parent exists before selecting a temporary location.
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
         # Determine temp directory
         if project_path:
             temp_dir = Path(project_path) / "temp"
@@ -129,18 +145,17 @@ class WriteOnceFileHelper:
                 # Force data to disk
                 os.fsync(f.fileno())
 
-            # Ensure parent directory exists
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Atomically rename to final destination
-            os.replace(temp_path, target_path)
+            # Atomically publish the complete file, without replacing a target.
+            WriteOnceFileHelper._publish(temp_path, target_path)
         except Exception as e:
             # Clean up temp file on failure
             try:
                 os.unlink(temp_path)
             except Exception:
                 pass
-            raise IOError(f"Failed to write file {target_path}: {e}")
+            if isinstance(e, FileExistsError):
+                raise
+            raise IOError(f"Failed to write file {target_path}: {e}") from e
 
         return bytes_written
 

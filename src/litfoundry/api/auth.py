@@ -16,6 +16,7 @@ from litfoundry.auth.bootstrap import (
     is_bootstrap_token_expired,
     verify_bootstrap_token,
 )
+from litfoundry.auth.password_policy import validate_password
 from litfoundry.auth.sessions import create_token_pair, rotate_refresh_token
 from litfoundry.auth.throttling import LoginThrottler, ThrottlingPolicy
 from litfoundry.catalog import AuditEvent, AuthSettings, BootstrapToken, RefreshToken, User
@@ -101,21 +102,13 @@ def setup_admin():
         # Get request data
         data = request.get_json() or {}
         token = data.get("token", "").strip()
-        password = data.get("password", "").strip()
+        password = data.get("password", "")
 
         if not token:
             raise ApiError(code="VALIDATION_ERROR", status=400, message="Bootstrap token required")
 
-        if not password:
-            raise ApiError(code="VALIDATION_ERROR", status=400, message="Password required")
-
-        # Validate password policy (basic: 8+ chars)
-        if len(password) < 8:
-            raise ApiError(
-                code="VALIDATION_ERROR",
-                status=400,
-                message="Password must be at least 8 characters",
-            )
+        settings = get_or_create_auth_settings(db_session)
+        password = validate_password(password, settings.password_policy_json)
 
         # Find unconsumed bootstrap token
         bootstrap_token = db_session.query(BootstrapToken).filter_by(consumed_at=None).first()
@@ -192,13 +185,13 @@ def login():
     try:
         data = request.get_json() or {}
         username = data.get("username", "").strip()
-        password = data.get("password", "").strip()
+        password = data.get("password", "")
         provider_name = data.get("provider", "local").strip()
 
         # Only trust the peer address or an address rewritten by the trusted proxy middleware.
         client_ip = request.remote_addr or "unknown"
 
-        if not username or not password:
+        if not username or not isinstance(password, str) or not password:
             raise ApiError(
                 code="VALIDATION_ERROR", status=400, message="Username and password required"
             )
@@ -439,17 +432,9 @@ def change_password():
             raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session")
         if user.account_type != "local":
             raise ApiError(code="FORBIDDEN", status=403, message="Local password change only")
-        policy = json.loads(settings.password_policy_json)
-        min_length = max(8, int(policy.get("min_length", 8)))
-        new = new.strip()
-        if len(new) < min_length:
-            raise ApiError(
-                code="VALIDATION_ERROR",
-                status=400,
-                message=f"Password must be at least {min_length} characters",
-            )
+        new = validate_password(new, settings.password_policy_json)
         provider = LocalProvider()
-        if provider.verify_credentials(user.username, current.strip(), db_session()) is None:
+        if provider.verify_credentials(user.username, current, db_session()) is None:
             raise ApiError(code="FORBIDDEN", status=403, message="Invalid current password")
         provider.change_password(user, new, db_session())
         user.must_change_password = False

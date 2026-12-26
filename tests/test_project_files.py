@@ -1,5 +1,8 @@
 """Tests for project file management."""
 
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -64,6 +67,69 @@ class TestWriteOnceFileHelper:
 
         assert bytes_written == len(source_data)
         assert target.read_bytes() == source_data
+
+    @pytest.mark.parametrize("mode", ["bytes", "text", "stream"])
+    @pytest.mark.parametrize("project_temp", [False, True])
+    def test_duplicate_write_preserves_original_and_removes_temp(
+        self, tmp_path, mode, project_temp
+    ):
+        """A second write cannot modify the persistent artifact."""
+        project = tmp_path if project_temp else None
+        target = tmp_path / "artifacts" / "output.txt"
+        WriteOnceFileHelper.write_bytes(target, b"original", project)
+        with pytest.raises(FileExistsError):
+            if mode == "bytes":
+                WriteOnceFileHelper.write_bytes(target, b"replacement", project)
+            elif mode == "text":
+                WriteOnceFileHelper.write_text(target, "replacement", project_path=project)
+            else:
+                WriteOnceFileHelper.write_file_from_stream(target, BytesIO(b"replacement"), project)
+        assert target.read_bytes() == b"original"
+        assert not list(tmp_path.rglob(".tmp-*"))
+
+    @pytest.mark.parametrize("mode", ["bytes", "stream"])
+    def test_simultaneous_duplicate_publish_one_winner(self, tmp_path, mode, monkeypatch):
+        """Both concurrent writers reach publication; exactly one succeeds."""
+        target = tmp_path / "artifacts" / "output.bin"
+        rendezvous = Barrier(2)
+        publish = WriteOnceFileHelper._publish
+
+        def simultaneous(temp_path, target_path):
+            rendezvous.wait(timeout=10)
+            publish(temp_path, target_path)
+
+        monkeypatch.setattr(WriteOnceFileHelper, "_publish", staticmethod(simultaneous))
+
+        def write(data):
+            try:
+                if mode == "bytes":
+                    WriteOnceFileHelper.write_bytes(target, data, tmp_path)
+                else:
+                    WriteOnceFileHelper.write_file_from_stream(target, BytesIO(data), tmp_path)
+                return data
+            except FileExistsError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, (b"a" * 32768, b"b" * 32768)))
+        assert results.count(None) == 1
+        assert target.read_bytes() == next(result for result in results if result is not None)
+        assert not list(tmp_path.rglob(".tmp-*"))
+
+    def test_interrupted_stream_does_not_publish_partial_file(self, tmp_path):
+        """Failure after receiving a chunk does not leave a partial final file."""
+
+        class InterruptedStream(BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    raise OSError("stream interrupted")
+                return super().read(size)
+
+        target = tmp_path / "nested" / "output.bin"
+        with pytest.raises(IOError, match="stream interrupted"):
+            WriteOnceFileHelper.write_file_from_stream(target, InterruptedStream(b"partial"))
+        assert not target.exists()
+        assert not list(tmp_path.rglob(".tmp-*"))
 
 
 class TestStagedProvisioning:

@@ -11,48 +11,24 @@ import mimetypes
 from pathlib import Path
 
 from flask import abort, jsonify, make_response, render_template_string, request
+from werkzeug.routing import PathConverter
 
 from litfoundry.constants import ProductConstants
 from litfoundry.filesystem import validate_contained_path
+from litfoundry.resources import runtime_resource_root
 
 logger = logging.getLogger(__name__)
 
 
+class GUIPathConverter(PathConverter):
+    """Match GUI paths without hiding API routing errors."""
+
+    regex = r"(?!api(?:/|$))[^/].*?"
+
+
 def _get_frontend_root() -> Path:
-    """Get the frontend root directory.
-
-    The frontend directory is deployed alongside the package at:
-    <package_parent>/frontend
-
-    When running from the repository: <repo>/frontend
-    When running as an installed package: <site-packages>/../../../frontend
-    """
-    # Start from the litfoundry package directory
-    # __file__ = .../litfoundry/api/frontend.py
-    # parent = .../litfoundry/api/
-    # parent.parent = .../litfoundry/
-    # parent.parent.parent = .../  (site-packages or repo root area)
-    api_file = Path(__file__)
-    litfoundry_dir = api_file.parent.parent  # litfoundry/
-
-    # Look for frontend in sibling directories
-    # Case 1: Running from repository (litfoundry/ and frontend/ are siblings)
-    repo_root = litfoundry_dir.parent  # One level up from litfoundry/
-    frontend_path = repo_root / "frontend"
-
-    if frontend_path.exists() and frontend_path.is_dir():
-        return frontend_path
-
-    # Case 2: Running from installed package layout
-    # This shouldn't happen in practice for this project, but keep as fallback
-    package_root = litfoundry_dir.parent.parent
-    fallback_path = package_root / "frontend"
-
-    if fallback_path.exists() and fallback_path.is_dir():
-        return fallback_path
-
-    # If neither found, return the first attempt (repo case) so the error is clear
-    return frontend_path
+    """Return the bundled or editable-checkout frontend tree."""
+    return runtime_resource_root("frontend")
 
 
 def setup_frontend_routes(app):
@@ -69,6 +45,7 @@ def setup_frontend_routes(app):
 
     """
     frontend_root = _get_frontend_root()
+    app.url_map.converters["gui_path"] = GUIPathConverter
 
     def asset_path(family: str, filename: str) -> Path:
         """Resolve a URL path only inside its designated static asset directory."""
@@ -185,7 +162,7 @@ def setup_frontend_routes(app):
         return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
 
     @app.route("/", methods=["GET"])
-    @app.route("/<path:path>", methods=["GET"])
+    @app.route("/<gui_path:path>", methods=["GET"])
     def spa_shell(path=""):
         """SPA fallback: serve index.html for non-API GUI paths.
 

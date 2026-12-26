@@ -14,25 +14,20 @@ export default {
     const systemInfo = ref(null);
     const readinessChecks = ref(null);
     const loading = ref(true);
+    const error = ref('');
 
     const loadSystemInfo = async () => {
       loading.value = true;
       try {
-        // Fetch system info and health check
-        readinessChecks.value = await apiClient.get('/health/ready');
-
-        // Get basic system info from config (hardcoded for now)
-        systemInfo.value = {
-          version: '1.3.0',
-          runMode: 'server',
-          hostname: window.location.hostname,
-          environment: 'production',
-          pythonVersion: '3.12+',
-          framework: 'Flask',
-          database: 'SQLite',
-        };
+        error.value = '';
+        // Readiness 503 for authorized administrators includes real diagnostics.
+        readinessChecks.value = await apiClient.get('/health/ready', {
+          validateStatus: status => status === 200 || status === 503,
+        });
+        systemInfo.value = readinessChecks.value.system || null;
+        if (!systemInfo.value) error.value = readinessChecks.value.reason || 'Diagnostics unavailable';
       } catch (err) {
-        console.error('Failed to load system info', err);
+        error.value = err.message || 'Failed to load system info';
       } finally {
         loading.value = false;
       }
@@ -44,6 +39,8 @@ export default {
       h('div', { class: 'p-6 max-w-4xl mx-auto' }, [
         h('h1', { class: 'text-3xl font-bold mb-6' }, 'System Information'),
 
+        loading.value && h('p', 'Loading diagnostics...'),
+        error.value && h('p', { role: 'alert' }, error.value),
         systemInfo.value &&
           h('div', { class: 'grid gap-6' }, [
             h('div', { class: 'bg-white p-6 rounded-lg shadow' }, [
@@ -62,6 +59,19 @@ export default {
                 [h('dt', { class: 'font-semibold' }, 'Run Mode'), h('dd', { class: 'text-gray-600' }, systemInfo.value.runMode)],
                 [h('dt', { class: 'font-semibold' }, 'Hostname'), h('dd', { class: 'text-gray-600 break-all' }, systemInfo.value.hostname)],
                 [h('dt', { class: 'font-semibold' }, 'Environment'), h('dd', { class: 'text-gray-600' }, systemInfo.value.environment)],
+                [h('dt', { class: 'font-semibold' }, 'Trusted Proxies'), h('dd', {}, systemInfo.value.trustedProxies.join(', ') || 'None')],
+                [h('dt', { class: 'font-semibold' }, 'Allowed Hosts'), h('dd', {}, systemInfo.value.allowedHosts.join(', ') || 'Not configured')],
+                [h('dt', { class: 'font-semibold' }, 'Port'), h('dd', {}, systemInfo.value.port ?? 'Not configured')],
+              ]),
+            ]),
+
+            h('div', { class: 'bg-white p-6 rounded-lg shadow' }, [
+              h('h2', { class: 'text-2xl font-bold mb-4' }, 'Schema and Migration Status'),
+              h('dl', { class: 'space-y-2' }, [
+                ...Object.entries(readinessChecks.value.migrations || {}).map(([key, value]) => [
+                  h('dt', { class: 'font-semibold' }, key),
+                  h('dd', {}, value == null ? 'No migration recorded' : typeof value === 'object' ? JSON.stringify(value) : String(value)),
+                ]),
               ]),
             ]),
 
@@ -78,11 +88,11 @@ export default {
                     }, readinessChecks.value.status),
                   ],
                   ...(readinessChecks.value.checks
-                    ? Object.entries(readinessChecks.value.checks).map(([key, value]) => [
+                    ? Object.entries(readinessChecks.value.checkDetails || {}).map(([key, value]) => [
                         h('dt', { class: 'font-semibold text-sm' }, key),
                         h('dd', {
-                          class: value === 'ok' ? 'text-green-600 text-sm' : 'text-red-600 text-sm'
-                        }, value),
+                          class: value.status === 'ok' ? 'text-green-600 text-sm' : 'text-red-600 text-sm'
+                        }, [value.status, value.reason, value.free_mb && value.free_mb + ' MB free'].filter(Boolean).join(' - ')),
                       ])
                     : []),
                 ]),

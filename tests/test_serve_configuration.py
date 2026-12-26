@@ -253,6 +253,7 @@ def test_production_session_cookie_flags_and_csrf(tmp_path, mode, scheme, secure
             "/api/v1/auth/login",
             json={"username": "admin", "password": "AdminPass123"},
             base_url=base_url,
+            headers={"Origin": base_url},
         )
         assert response.status_code == 200
         cookies = response.headers.getlist("Set-Cookie")
@@ -265,12 +266,17 @@ def test_production_session_cookie_flags_and_csrf(tmp_path, mode, scheme, secure
             assert ("; Secure" in header) is secure
             assert "; HttpOnly" not in header
         assert client.get("/api/v1/auth/me", base_url=base_url).status_code == 200
-        assert client.post("/api/v1/auth/logout", base_url=base_url).status_code == 403
+        assert (
+            client.post(
+                "/api/v1/auth/logout", base_url=base_url, headers={"Origin": base_url}
+            ).status_code
+            == 403
+        )
         csrf = client.get_cookie("csrf_access_token").value
         assert (
             client.post(
                 "/api/v1/auth/logout",
-                headers={"X-CSRF-TOKEN": csrf},
+                headers={"X-CSRF-TOKEN": csrf, "Origin": base_url},
                 base_url=base_url,
             ).status_code
             == 200

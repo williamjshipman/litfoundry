@@ -25,6 +25,7 @@ def test_unavailable_catalogue_routes(tmp_path, root_kind):
         config["LITFOUNDRY_DATA_ROOT"] = str(root)
     app = create_app(config)
     client = app.test_client()
+    client.environ_base["HTTP_ORIGIN"] = "http://localhost"
 
     assert client.get("/api/v1/health/live").status_code == 200
     denied = client.get("/api/v1/health/ready")

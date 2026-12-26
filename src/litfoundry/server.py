@@ -8,6 +8,7 @@ from pathlib import Path
 from litfoundry.app import create_app
 from litfoundry.config import Config
 from litfoundry.logging import setup_logging, shutdown_logging
+from litfoundry.schema_gates import check_catalogue_schema_on_startup
 
 
 def start_server(root: Path, port: int = 5080, mode: str = "server") -> None:
@@ -25,6 +26,8 @@ def start_server(root: Path, port: int = 5080, mode: str = "server") -> None:
     """
     # Validate the data root
     Config.validate_data_root(root)
+
+    check_catalogue_schema_on_startup(root)
 
     # Set up structured logging
     setup_logging(
