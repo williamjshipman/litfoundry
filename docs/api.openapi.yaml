@@ -357,6 +357,47 @@ paths:
             Retry-After:
               schema:
                 type: integer
+  /auth/refresh:
+    post:
+      summary: Rotate the browser session
+      description: >
+        Requires the HttpOnly refresh cookie scoped to this endpoint and the matching
+        refresh CSRF header. Rotates both cookies; replay revokes the refresh-token family.
+      security:
+      - refreshCookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: New access and refresh cookies set (no tokens in response body)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success: {type: boolean}
+        '401':
+          description: Invalid, expired, revoked, replayed or stale session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: CSRF verification failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Catalogue unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/methods:
     get:
       summary: List available authentication methods
@@ -515,6 +556,114 @@ paths:
                 $ref: '#/components/schemas/Error'
       security:
       - cookieAuth: []
+    delete:
+      summary: Confirm project deletion and move the folder to trash
+      description: >
+        Owner or administrator only. Revokes discovery, cancels jobs and waits a
+        bounded interval for active jobs/writers. PROJECT_BUSY leaves the deletion
+        pending; retry the confirmed request once operations have drained.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      - name: confirm
+        in: query
+        schema: {type: boolean}
+        description: Must be true unless the JSON body confirms deletion
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confirm: {type: boolean}
+      responses:
+        '200':
+          description: Project folder moved to trash; catalogue tombstone retained
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state_code, deleted]
+                properties:
+                  id: {type: string, format: uuid}
+                  state_code: {type: string, enum: [deleting]}
+                  deleted: {type: boolean}
+        '400':
+          description: Explicit confirmation required
+        '401':
+          description: Authentication required
+        '403':
+          description: CSRF verification failed or visible project without owner rights
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable or busy; retry when operations have drained
+  /projects/{project_id}/archive:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Archive a ready project
+      description: Owner or administrator only; projects with active jobs or writers must drain first.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Archived project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSummary'
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project busy or unavailable
+  /projects/{project_id}/unarchive:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Restore an archived project to ready state
+      description: Owner or administrator only.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Ready project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSummary'
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
   /projects/{project_id}/sharing:
     parameters:
     - name: project_id
@@ -669,6 +818,10 @@ components:
       type: apiKey
       in: cookie
       name: access_token_cookie
+    refreshCookieAuth:
+      type: apiKey
+      in: cookie
+      name: refresh_token_cookie
   schemas:
     ProjectSummary:
       type: object

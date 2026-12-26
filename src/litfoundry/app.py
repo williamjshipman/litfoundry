@@ -83,6 +83,8 @@ def create_app(config: dict | None = None) -> Flask:
     app.config.setdefault("JWT_TOKEN_LOCATION", ["cookies"])
     app.config.setdefault("JWT_COOKIE_SECURE", True)  # HTTPS only
     app.config.setdefault("JWT_COOKIE_CSRF_PROTECT", True)
+    app.config.setdefault("JWT_REFRESH_COOKIE_PATH", "/api/v1/auth/refresh")
+    app.config.setdefault("JWT_REFRESH_CSRF_COOKIE_PATH", "/")
     app.config.setdefault("JWT_COOKIE_SAMESITE", "Lax")
     app.config.setdefault("JWT_COOKIE_HTTPONLY", True)
     app.config.setdefault("JWT_ALGORITHM", "HS256")

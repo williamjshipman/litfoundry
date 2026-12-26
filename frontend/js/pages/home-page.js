@@ -4,9 +4,106 @@
  * Provides filters and a create button.
  */
 
-import { h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { h, ref, onMounted, onUnmounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 import { LoadingComponent, EmptyComponent, ErrorComponent } from '../components.js';
 import { apiClient } from '../api-client.js';
+
+// Keep job-list polling separate from project loading so a temporary job API
+// failure does not replace the discoverable projects on Home.
+const RecentJobs = {
+  name: 'RecentJobs',
+  setup() {
+    const jobs = ref([]);
+    const loading = ref(true);
+    const error = ref(null);
+    let timer = null;
+    let controller = null;
+    let stopped = false;
+
+    const schedule = () => {
+      if (timer !== null) clearTimeout(timer);
+      if (!stopped) {
+        timer = setTimeout(loadJobs, document.hidden ? 15000 : 3000);
+      }
+    };
+
+    const loadJobs = async () => {
+      if (stopped || controller) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      controller = new AbortController();
+      try {
+        const data = await apiClient.get('/jobs', { signal: controller.signal });
+        if (stopped) return;
+        jobs.value = data.jobs || [];
+        error.value = null;
+      } catch (err) {
+        if (stopped) return;
+        error.value = err.requestId ? err.message + ' (Reference: ' + err.requestId + ')' : err.message;
+      } finally {
+        controller = null;
+        if (!stopped) {
+          loading.value = false;
+          schedule();
+        }
+      }
+    };
+
+    const visibilityChanged = () => {
+      if (controller) return;
+      if (document.hidden) schedule();
+      else loadJobs();
+    };
+
+    const progressData = (job) => {
+      if (typeof job.progress === 'string') {
+        try { return JSON.parse(job.progress); } catch { return null; }
+      }
+      return job.progress;
+    };
+
+    const renderJob = (job) => {
+      const progress = progressData(job);
+      const percent = progress?.percent_complete;
+      const showProgress = typeof percent === 'number' && Number.isFinite(percent);
+      const clamped = showProgress ? Math.round(Math.max(0, Math.min(100, percent))) : 0;
+      return h('li', { key: job.id, class: 'recent-job border border-gray-300 rounded p-4' }, [
+        h('div', { class: 'flex justify-between items-start' }, [
+          h('strong', { class: 'font-semibold' }, job.type || 'Job'),
+          h('span', { class: 'recent-job-status', 'aria-label': 'Job status' }, job.status),
+        ]),
+        showProgress && h('div', [
+          h('progress', { value: clamped, max: 100, 'aria-label': 'Job progress' }),
+          h('span', ' ' + clamped + '%'),
+        ]),
+        progress?.message && h('p', { class: 'text-sm text-gray-600' }, progress.message),
+        job.error_message && h('p', { class: 'text-sm text-red-700' }, job.error_message),
+      ]);
+    };
+
+    onMounted(() => {
+      document.addEventListener('visibilitychange', visibilityChanged);
+      loadJobs();
+    });
+    onUnmounted(() => {
+      stopped = true;
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      if (timer !== null) clearTimeout(timer);
+      if (controller) controller.abort();
+    });
+
+    return () => h('section', { class: 'recent-jobs mt-6', 'aria-label': 'Recent jobs' }, [
+      h('h2', { class: 'text-xl font-semibold text-gray-900 mb-4' }, 'Recent jobs'),
+      loading.value
+        ? LoadingComponent({ message: 'Loading recent jobs...' })
+        : error.value
+          ? ErrorComponent({ message: error.value, onRetry: loadJobs })
+          : jobs.value.length === 0
+            ? EmptyComponent({ title: 'No recent jobs' })
+            : h('ul', { class: 'space-y-3' }, jobs.value.map(renderJob)),
+    ]);
+  },
+};
 
 export default {
   name: 'HomePage',
@@ -89,10 +186,7 @@ export default {
         // Filter by text
         if (filterText.value) {
           const query = filterText.value.toLowerCase();
-          return (
-            (p.title || '').toLowerCase().includes(query) ||
-            (p.description && p.description.toLowerCase().includes(query))
-          );
+          return (p.title || '').toLowerCase().includes(query);
         }
 
         return true;
@@ -229,8 +323,8 @@ export default {
           h('div', { class: 'flex-1' }, [
             h('input', {
               type: 'text',
-              placeholder: 'Search projects...',
-              'aria-label': 'Search projects',
+              placeholder: 'Search project titles...',
+              'aria-label': 'Search project titles',
               value: filterText.value,
               onInput: (e) => { filterText.value = e.target.value; },
               class: 'w-full px-4 py-2 border border-gray-300 rounded',
@@ -258,6 +352,7 @@ export default {
           : error.value
           ? renderError()
           : renderProjects(),
+        h(RecentJobs),
       ]);
     };
 

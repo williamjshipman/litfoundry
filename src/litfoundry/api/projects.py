@@ -5,8 +5,8 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from time import time
-from uuid import uuid4
+from time import monotonic, sleep, time
+from uuid import UUID, uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
@@ -196,6 +196,7 @@ def list_projects():
                 and_(ProjectACL.project_id == ProjectDirectory.id, ProjectACL.user_id == user_id),
             )
         )
+        query = query.filter(ProjectDirectory.state_code != "deleting")
         owned = ProjectDirectory.owner_user_id == user_id
         explicit_grant = ProjectACL.role.in_(("viewer", "editor"))
         no_acl = ProjectACL.role.is_(None)
@@ -454,6 +455,227 @@ def get_project(project_id: str):
         )
         response.headers["ETag"] = create_etag(row[3])
         return response
+    finally:
+        db_session.remove()
+
+
+def _lifecycle_owner(db_session, project_id):
+    """Load the current owner/admin under the SQLite write transaction."""
+    user_id = _authenticated_user_id()
+    user = db_session.query(User).filter_by(id=user_id).first()
+    if not user or not user.active:
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+    if user.must_change_password:
+        raise ApiError(
+            code="FORBIDDEN",
+            status=403,
+            message="Password change required",
+            details={"detail": "PASSWORD_CHANGE_REQUIRED"},
+        )
+    project = db_session.query(ProjectDirectory).filter_by(id=project_id).first()
+    if not project:
+        raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+    if user.role != "admin" and project.owner_user_id != user_id:
+        decision = authorize(user, project_id, db_session())
+        if project.state_code == "deleting" or decision.level == AccessLevel.NONE:
+            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+        raise ApiError(code="FORBIDDEN", status=403, message="Owner or administrator required")
+    return user, project
+
+
+def _lifecycle_audit(db_session, user_id, project_id, action):
+    db_session.add(
+        AuditEvent(
+            id=str(uuid4()),
+            actor_user_id=user_id,
+            action=action,
+            resource_type="project",
+            resource_id=project_id,
+            status="success",
+            details=None,
+            error_message=None,
+            request_id=get_or_create_request_id(),
+            ip_address=request.remote_addr or "unknown",
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+
+
+def _project_busy(db_session, project_id) -> bool:
+    return bool(
+        db_session.execute(
+            text("""
+        SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=:id
+            AND status IN ('queued','running','cancelling'))
+        OR EXISTS(SELECT 1 FROM active_writers WHERE project_id=:id)
+        """),
+            {"id": project_id},
+        ).scalar()
+    )
+
+
+def _set_archive_state(project_id: str, target: str):
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        # Serialize lifecycle transitions against job claims and writer registration.
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user, project = _lifecycle_owner(db_session, project_id)
+        expected = "archived" if target == "ready" else "ready"
+        if project.state_code not in (expected, target):
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable",
+                details={"detail": "PROJECT_UNAVAILABLE"},
+            )
+        if project.state_code != target:
+            if target == "archived" and _project_busy(db_session, project_id):
+                raise ApiError(
+                    code="PROJECT_BUSY", status=409, message="Project has active jobs or writers"
+                )
+            project.state_code = target
+            project.updated_at = datetime.now(timezone.utc)
+            _lifecycle_audit(
+                db_session,
+                user.id,
+                project_id,
+                "project_archived" if target == "archived" else "project_unarchived",
+            )
+        response = jsonify(_project_summary(project, project.owner.username, user.id))
+        db_session.commit()
+        return response
+    finally:
+        db_session.remove()
+
+
+@bp.route("/<project_id>/archive", methods=["POST"])
+def archive_project(project_id: str):
+    """Archive a ready project; active operations must finish first."""
+    return _set_archive_state(project_id, "archived")
+
+
+@bp.route("/<project_id>/unarchive", methods=["POST"])
+def unarchive_project(project_id: str):
+    """Restore an archived project to ready."""
+    return _set_archive_state(project_id, "ready")
+
+
+@bp.route("/<project_id>", methods=["DELETE"])
+def delete_project(project_id: str):
+    """Revoke project access, drain jobs and move the folder to trash."""
+    _authenticated_user_id()
+    data = request.get_json(silent=True)
+    if request.args.get("confirm") != "true" and not (
+        isinstance(data, dict) and data.get("confirm") is True
+    ):
+        raise ApiError(
+            code="VALIDATION_ERROR", status=400, message="Explicit confirmation required"
+        )
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user, project = _lifecycle_owner(db_session, project_id)
+        if project.state_code not in ("ready", "archived", "deleting"):
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable",
+                details={"detail": "PROJECT_UNAVAILABLE"},
+            )
+        root = Path(current_app.config["DATA_ROOT"]).resolve()
+        # UUID-only filesystem names, never an arbitrary project ID or path.
+        try:
+            if str(UUID(project_id)) != project_id:
+                raise ValueError("Invalid UUID")
+            source_rel = Path("projects") / project_id
+            target_rel = Path("trash") / project_id
+            if project.relative_path not in (source_rel.as_posix(), target_rel.as_posix()):
+                raise ValueError("Invalid catalogue project path")
+            source = validate_contained_path(root, source_rel)
+            target = validate_contained_path(root, target_rel)
+            if (root / source_rel).is_symlink() or (root / target_rel).is_symlink():
+                raise ValueError("Symlink project folder")
+            if not target.parent.is_dir():
+                raise ValueError("Trash directory missing")
+            if source.exists() and (not source.is_dir() or target.exists()):
+                raise ValueError("Project folder collision")
+            if source.exists():
+                ProjectManifest.validate_manifest(ProjectManifest.read_manifest(source), project_id)
+            if not source.exists() and not (
+                target.is_dir()
+                and project.state_code == "deleting"
+                and ProjectManifest.validate_manifest(
+                    ProjectManifest.read_manifest(target), project_id
+                )
+            ):
+                raise ValueError("Project folder missing")
+        except (ValueError, OSError) as exc:
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project folder unavailable",
+                details={"detail": "PROJECT_UNAVAILABLE"},
+            ) from exc
+
+        if project.state_code != "deleting":
+            project.state_code = "deleting"
+            project.public_access = "none"
+            project.updated_at = datetime.now(timezone.utc)
+            db_session.query(ProjectACL).filter_by(project_id=project_id).delete()
+            _lifecycle_audit(db_session, user.id, project_id, "project_deleting")
+        db_session.execute(
+            text("""
+            UPDATE jobs SET status=CASE WHEN status='queued' THEN 'cancelled'
+                  ELSE 'cancelling' END, updated_at=:now
+            WHERE project_id=:id AND status IN ('queued','running')
+            """),
+            {"id": project_id, "now": datetime.now(timezone.utc)},
+        )
+        db_session.commit()
+
+        # Never move a folder while any worker or registered writer could still
+        # hold it open. A timeout leaves the inaccessible tombstone for retry.
+        deadline = monotonic() + 2
+        while True:
+            db_session.execute(text("BEGIN IMMEDIATE"))
+            user, project = _lifecycle_owner(db_session, project_id)
+            if project.state_code != "deleting":
+                raise ApiError(code="CONFLICT", status=409, message="Project state changed")
+            if not _project_busy(db_session, project_id):
+                break
+            db_session.rollback()
+            if monotonic() >= deadline:
+                raise ApiError(
+                    code="PROJECT_BUSY",
+                    status=409,
+                    message="Project jobs are still draining; retry deletion",
+                )
+            sleep(0.05)
+
+        # Revalidate paths immediately before the filesystem operation.
+        source = validate_contained_path(root, source_rel)
+        target = validate_contained_path(root, target_rel)
+        if source.exists():
+            if target.exists() or (root / source_rel).is_symlink():
+                raise ApiError(code="CONFLICT", status=409, message="Project folder collision")
+            try:
+                source.rename(target)
+            except OSError as exc:
+                raise ApiError(
+                    code="PROJECT_BUSY",
+                    status=409,
+                    message="Project folder could not be moved; retry deletion",
+                ) from exc
+        if not target.is_dir() or not ProjectManifest.validate_manifest(
+            ProjectManifest.read_manifest(target), project_id
+        ):
+            raise ApiError(code="CONFLICT", status=409, message="Trash folder unavailable")
+        if project.relative_path != target_rel.as_posix():
+            project.relative_path = target_rel.as_posix()
+            project.updated_at = datetime.now(timezone.utc)
+            _lifecycle_audit(db_session, user.id, project_id, "project_deleted")
+        db_session.commit()
+        return jsonify({"id": project_id, "state_code": "deleting", "deleted": True})
     finally:
         db_session.remove()
 
