@@ -5,6 +5,8 @@ import shutil
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
+from heapq import merge
+from itertools import islice
 from pathlib import Path
 from time import monotonic, sleep, time
 from uuid import UUID, uuid4
@@ -19,6 +21,7 @@ from litfoundry.api.errors import ApiError, catalogue_unavailable_error, get_or_
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import (
     create_etag,
+    parse_offset_pagination,
     parse_pagination_params,
     sign_cursor,
     verify_cursor,
@@ -916,6 +919,20 @@ def update_sharing(project_id: str):
         db_session.remove()
 
 
+def _audit_time_filter(name: str) -> str | None:
+    """Parse a timestamp into UTC; missing bounds are open-ended."""
+    value = request.args.get(name)
+    if value is None:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    except ValueError:
+        raise ApiError("VALIDATION_ERROR", 400, f"Invalid {name} timestamp") from None
+
+
 @bp.route("/<project_id>/audit-events", methods=["GET"])
 @project_permission(AccessLevel.VIEWER)
 def get_audit_events(project_id: str):
@@ -958,37 +975,50 @@ def get_audit_events(project_id: str):
         if not project:
             raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
 
-        # Get audit events from catalogue (admin access, sharing changes)
-        actor_user_id = request.args.get("actor_user_id")
+        if project.state_code not in ("ready", "archived") or (
+            project.project_schema_version != get_latest_project_schema_version()
+        ):
+            raise ApiError(
+                "CONFLICT", 409, "Project unavailable", {"detail": "PROJECT_UNAVAILABLE"}
+            )
+        actor = request.args.get("actor_user_id")
         action = request.args.get("action")
-        limit = min(int(request.args.get("limit", "50")), 500)
-        offset = int(request.args.get("offset", "0"))
+        limit, offset = parse_offset_pagination(50, 500)
+        start = _audit_time_filter("start_time")
+        end = _audit_time_filter("end_time")
+        if start and end and start > end:
+            raise ApiError("VALIDATION_ERROR", 400, "start_time must not follow end_time")
 
-        # Query catalogue audit events for this project
-        query = db_session.query(AuditEvent).filter(
-            AuditEvent.resource_type == "project",
-            AuditEvent.resource_id == project_id,
+        # Filter and order each source identically; stream the merged page.
+        stamp = func.julianday(AuditEvent.created_at)
+        query = db_session.query(AuditEvent, stamp.label("stamp")).filter(
+            AuditEvent.resource_type == "project", AuditEvent.resource_id == project_id
         )
-
-        if actor_user_id:
-            query = query.filter(AuditEvent.actor_user_id == actor_user_id)
-
+        clauses = ["project_info_id = ?"]
+        params = [project_id]
+        if actor:
+            query = query.filter(AuditEvent.actor_user_id == actor)
+            clauses.append("actor_user_id = ?")
+            params.append(actor)
         if action:
             query = query.filter(AuditEvent.action == action)
+            clauses.append("action = ?")
+            params.append(action)
+        if start:
+            query = query.filter(stamp >= func.julianday(start))
+            clauses.append("julianday(created_at) >= julianday(?)")
+            params.append(start)
+        if end:
+            query = query.filter(stamp <= func.julianday(end))
+            clauses.append("julianday(created_at) <= julianday(?)")
+            params.append(end)
+        where = " AND ".join(clauses)
 
-        # Sort by created_at descending
-        query = query.order_by(AuditEvent.created_at.desc())
-
-        # Get total count
-        total_count = query.count()
-
-        # Apply pagination
-        events = query.offset(offset).limit(limit).all()
-
-        # Build response
-        items = []
-        for event in events:
-            items.append(
+        def catalogue_row(event, timestamp):
+            return (
+                timestamp,
+                event.id,
+                0,
                 {
                     "id": event.id,
                     "actor_user_id": event.actor_user_id,
@@ -997,8 +1027,47 @@ def get_audit_events(project_id: str):
                     "resource_id": event.resource_id,
                     "details": event.details,
                     "created_at": event.created_at.isoformat(),
-                }
+                },
             )
+
+        def project_row(row):
+            data = dict(row)
+            timestamp = data.pop("stamp")
+            data["created_at"] = datetime.fromisoformat(data["created_at"]).isoformat()
+            return timestamp, data["id"], 1, data
+
+        try:
+            root = Path(current_app.config["DATA_ROOT"])
+            path = validate_contained_path(root, Path(project.relative_path) / "project.sqlite")
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                project_count = conn.execute(
+                    f"SELECT COUNT(*) FROM project_audit_events WHERE {where}", params
+                ).fetchone()[0]
+                total_count = query.count() + project_count
+                rows = conn.execute(
+                    f"""SELECT id, actor_user_id, action, resource_type, resource_id, details,
+                    created_at, julianday(created_at) AS stamp FROM project_audit_events
+                    WHERE {where} ORDER BY stamp DESC, id DESC""",
+                    params,
+                )
+                catalogue_rows = query.order_by(stamp.desc(), AuditEvent.id.desc()).yield_per(100)
+                combined = merge(
+                    (catalogue_row(event, timestamp) for event, timestamp in catalogue_rows),
+                    (project_row(row) for row in rows),
+                    key=lambda row: row[:3],
+                    reverse=True,
+                )
+                items = (
+                    [row[3] for row in islice(combined, offset, min(offset + limit, total_count))]
+                    if offset < total_count
+                    else []
+                )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise ApiError(
+                "CONFLICT", 409, "Project unavailable", {"detail": "PROJECT_UNAVAILABLE"}
+            ) from exc
 
         return jsonify(
             {
@@ -1052,7 +1121,7 @@ def lookup_users():
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
         query_term = request.args.get("q", "").strip()
-        limit = min(int(request.args.get("limit", "20")), 100)
+        limit, _ = parse_offset_pagination(20, 100)
 
         if not query_term:
             raise ApiError(

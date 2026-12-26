@@ -312,3 +312,32 @@ class TestSecretManagerPortability:
         for original_secret, encrypted in zip(secrets_to_store, encrypted_secrets):
             decrypted = manager2.decrypt(encrypted)
             assert decrypted == original_secret
+
+
+def test_secret_helpers_use_only_the_configured_initialized_root(tmp_path):
+    """Independent initialized roots encrypt separately and missing roots fail closed."""
+    from flask import Flask
+
+    from litfoundry.secrets import decrypt_secret, encrypt_secret
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    missing = tmp_path / "missing"
+    for root in (first, second):
+        SecretManager(root / "secret_material").ensure_keys_exist()
+
+    app = Flask(__name__)
+    app.config["DATA_ROOT"] = first
+    with app.app_context():
+        ciphertext = encrypt_secret("synthetic secret")
+        assert decrypt_secret(ciphertext) == "synthetic secret"
+    assert decrypt_secret(ciphertext, data_root=first) == "synthetic secret"
+
+    app.config["DATA_ROOT"] = second
+    with app.app_context(), pytest.raises(ValueError, match="Decryption failed"):
+        decrypt_secret(ciphertext)
+    with pytest.raises(FileNotFoundError):
+        encrypt_secret("synthetic secret", data_root=missing)
+    assert not missing.exists()
+    with pytest.raises(ValueError, match="Data root"):
+        encrypt_secret("synthetic secret")

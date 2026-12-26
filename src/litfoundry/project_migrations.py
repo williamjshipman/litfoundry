@@ -1,6 +1,7 @@
 """Project database migration and upgrade management."""
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -135,13 +136,10 @@ def get_project_schema_version(project_path: Path) -> int:
         return 0
 
     try:
-        conn = sqlite3.connect(str(project_db))
-        cursor = conn.cursor()
-
-        # Get the latest version from alembic_version table
-        cursor.execute("SELECT version_num FROM alembic_version ORDER BY version_num DESC LIMIT 1")
-        row = cursor.fetchone()
-        conn.close()
+        with closing(sqlite3.connect(str(project_db))) as conn:
+            row = conn.execute(
+                "SELECT version_num FROM alembic_version ORDER BY version_num DESC LIMIT 1"
+            ).fetchone()
 
         if not row:
             return 0
@@ -208,11 +206,11 @@ def backup_database(db_path: Path, backup_dir: Path, backup_name: str | None = N
     backup_path = backup_dir / backup_name
 
     # Use SQLite backup API for consistency
-    source_conn = sqlite3.connect(str(db_path))
-    backup_conn = sqlite3.connect(str(backup_path))
-    source_conn.backup(backup_conn)
-    backup_conn.close()
-    source_conn.close()
+    with (
+        closing(sqlite3.connect(str(db_path))) as source_conn,
+        closing(sqlite3.connect(str(backup_path))) as backup_conn,
+    ):
+        source_conn.backup(backup_conn)
 
     return backup_path
 
@@ -232,11 +230,11 @@ def restore_database(backup_path: Path, target_path: Path) -> None:
         raise FileNotFoundError(f"Backup not found: {backup_path}")
 
     # Use SQLite backup API for consistency
-    backup_conn = sqlite3.connect(str(backup_path))
-    target_conn = sqlite3.connect(str(target_path))
-    backup_conn.backup(target_conn)
-    target_conn.close()
-    backup_conn.close()
+    with (
+        closing(sqlite3.connect(str(backup_path))) as backup_conn,
+        closing(sqlite3.connect(str(target_path))) as target_conn,
+    ):
+        backup_conn.backup(target_conn)
 
 
 def run_integrity_check(project_path: Path) -> tuple[bool, Optional[str]]:
@@ -258,11 +256,8 @@ def run_integrity_check(project_path: Path) -> tuple[bool, Optional[str]]:
         return False, "Database file not found"
 
     try:
-        conn = sqlite3.connect(str(project_db))
-        cursor = conn.cursor()
-        cursor.execute("PRAGMA integrity_check")
-        result = cursor.fetchone()[0]
-        conn.close()
+        with closing(sqlite3.connect(str(project_db))) as conn:
+            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
 
         if result == "ok":
             return True, None

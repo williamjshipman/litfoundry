@@ -6,6 +6,8 @@
 
 import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
+import { apiClient } from '/frontend/js/api-client.js';
+
 export default {
   name: 'AdminSystemPage',
   setup() {
@@ -17,12 +19,7 @@ export default {
       loading.value = true;
       try {
         // Fetch system info and health check
-        const response = await fetch('/api/v1/health/ready', {
-          credentials: 'include',
-        });
-        if (response.ok) {
-          readinessChecks.value = await response.json();
-        }
+        readinessChecks.value = await apiClient.get('/health/ready');
 
         // Get basic system info from config (hardcoded for now)
         systemInfo.value = {

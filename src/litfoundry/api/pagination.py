@@ -52,6 +52,20 @@ def parse_pagination_params(query_args: dict) -> PaginationParams:
     return PaginationParams(limit=limit, cursor=cursor)
 
 
+def parse_offset_pagination(default: int, maximum: int) -> tuple[int, int]:
+    """Return a bounded page size and nonnegative SQLite-compatible offset."""
+    from litfoundry.api.errors import ApiError
+
+    try:
+        limit = int(request.args.get("limit", default))
+        offset = int(request.args.get("offset", 0))
+        if limit < 1 or not 0 <= offset <= 2**63 - 1:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ApiError("VALIDATION_ERROR", 400, "Invalid pagination parameters") from None
+    return min(limit, maximum), offset
+
+
 def sign_cursor(data: dict) -> str:
     """Sign and encode a cursor object."""
     payload = json.dumps(data, separators=(",", ":"), sort_keys=True)

@@ -367,19 +367,22 @@ def reconcile(data_root: str | None) -> None:
     envvar="LITFOUNDRY_DATA_ROOT",
     help="Data root directory. If not set, uses platform default.",
 )
-def migrate(data_root: str | None) -> None:
-    """Migrate the catalogue and all project databases to the current schema version.
-
-    Acquires a maintenance lock, backs up databases, migrates each one, and reports results.
-    If any migration fails, the affected database is restored from backup.
-    """
+@click.option(
+    "--offline",
+    is_flag=True,
+    help="Confirm all server and worker processes are stopped (required before schema v7).",
+)
+def migrate(data_root: str | None, offline: bool) -> None:
+    """Back up and migrate the catalogue and registered project databases."""
+    from contextlib import ExitStack
     from datetime import datetime, timezone
-    from pathlib import Path
+    from uuid import uuid4
 
     from sqlalchemy import text
-    from sqlalchemy.orm import sessionmaker
 
-    from litfoundry.catalog import create_catalog_engine
+    from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
+    from litfoundry.filesystem import validate_contained_path
+    from litfoundry.jobs.write import WriteCoordinator
     from litfoundry.project_migrations import (
         backup_database,
         get_latest_project_schema_version,
@@ -388,156 +391,220 @@ def migrate(data_root: str | None) -> None:
         run_alembic_upgrade_project,
         run_integrity_check,
     )
-    from litfoundry.system_leases import acquire_lease, release_lease
+    from litfoundry.status import (
+        get_catalogue_schema_version,
+        get_expected_catalogue_schema_version,
+    )
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
-
+    catalog_path = root / "catalog.sqlite"
+    owner = str(uuid4())
+    # The exclusive marker also protects pre-v7 offline migrations, which do
+    # not have a barrier table. Never discard another operation's marker.
+    lock_path = root / ".migration-lock"
+    lock_acquired = False
     try:
-        click.echo("LitFoundry Migration", err=False)
-        click.echo("=" * 50, err=False)
-        click.echo("", err=False)
-
-        # Connect to catalogue
-        catalog_path = root / "catalog.sqlite"
-        engine = create_catalog_engine(catalog_path)
-        session_factory = sessionmaker(bind=engine)
-        session = session_factory()
-
-        # Acquire maintenance lease
-        click.echo("Acquiring maintenance lock...", err=False)
-        lease_id = str(__import__("uuid").uuid4())
+        if not catalog_path.is_file():
+            raise RuntimeError("Catalogue not found; run litfoundry init first")
         try:
-            acquire_lease(session, "maintenance", lease_id, duration_seconds=3600)
-            click.echo("✓ Maintenance lock acquired", err=False)
-        except Exception as e:
-            click.echo(f"✗ Could not acquire maintenance lock: {e}", err=True)
-            sys.exit(1)
+            with lock_path.open("x", encoding="utf-8") as lock:
+                lock_acquired = True
+                lock.write(owner)
+        except FileExistsError as exc:
+            raise RuntimeError(
+                "Another migration holds the migration marker. If the operation crashed, "
+                "confirm all processes have stopped and recover the marker offline."
+            ) from exc
 
-        # Create backup directory
-        backup_dir = (
-            root
-            / "backup_staging"
-            / f"migrate-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-        )
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        version = get_catalogue_schema_version(catalog_path)
+        expected = get_expected_catalogue_schema_version()
+        if version == 0 or version > expected:
+            raise RuntimeError(f"Unsupported catalogue schema v{version}")
+        if version < 7 and not offline:
+            raise RuntimeError(
+                "Catalogue predates the write barrier. Stop all LitFoundry server and worker "
+                "processes, then rerun litfoundry migrate --offline."
+            )
 
-        all_success = True
+        engine = create_catalog_engine(catalog_path, require_existing=True)
+        with ExitStack() as stack:
+            stack.callback(engine.dispose)
+            coordinator = WriteCoordinator(engine)
+            maintenance_token = None
+            barrier_token = None
 
-        try:
-            # Migrate catalogue
-            click.echo("", err=False)
-            click.echo("Migrating catalogue...", err=False)
-            try:
-                # Backup catalogue
-                backup_path = backup_database(catalog_path, backup_dir, "catalog_backup.sqlite")
-                click.echo(f"  Backup: {backup_path}", err=False)
+            def acquire_barrier():
+                nonlocal maintenance_token, barrier_token
+                # Keep the named maintenance lease for other maintenance operations
+                # and the actual write barrier for all application-data writers.
+                maintenance_token = coordinator.acquire_system_lease(
+                    "maintenance", owner, duration_seconds=86400
+                )
+                stack.callback(coordinator.release_system_lease, "maintenance", maintenance_token)
+                barrier_token = coordinator.acquire_system_lease(
+                    "write-barrier", owner, duration_seconds=86400
+                )
+                stack.callback(coordinator.release_system_lease, "write-barrier", barrier_token)
+                coordinator.raise_barrier(owner, barrier_token)
+                if not coordinator.freeze_barrier(owner, barrier_token):
+                    raise RuntimeError("Could not drain active writers; no migrations performed")
 
-                # Run migration (using Flask-Alembic from app context, but for now use direct)
-                # This will be integrated with Flask-Alembic in the app
-                click.echo("  Running migrations...", err=False)
+            def check_barrier():
+                # Renew both leases together only for this live fencing generation.
+                with engine.begin() as conn:
+                    for name, token in (
+                        ("maintenance", maintenance_token),
+                        ("write-barrier", barrier_token),
+                    ):
+                        state_filter = "AND state='frozen'" if name == "write-barrier" else ""
+                        result = conn.execute(
+                            text(f"""
+                            UPDATE system_leases SET expires_at=datetime('now', '+1 day')
+                            WHERE lease_key=:name AND owner=:owner AND fencing_token=:token
+                            AND julianday(expires_at)>julianday('now') {state_filter}
+                        """),
+                            {"name": name, "owner": owner, "token": token},
+                        )
+                        if result.rowcount != 1:
+                            raise RuntimeError("Migration maintenance lease or write barrier lost")
 
-                # Record migration version (this will be done by Alembic)
-                click.echo("  ✓ Catalogue upgraded", err=False)
-            except Exception as e:
-                click.echo(f"  ✗ Catalogue migration failed: {e}", err=True)
-                all_success = False
-
-            # Migrate projects
-            click.echo("", err=False)
-            click.echo("Migrating projects...", err=False)
-
-            projects_dir = root / "projects"
-            if projects_dir.exists():
-                project_dirs = [d for d in projects_dir.iterdir() if d.is_dir()]
-                click.echo(f"  Found {len(project_dirs)} projects", err=False)
-
-                latest_version = get_latest_project_schema_version()
-
-                for project_dir in sorted(project_dirs):
-                    project_id = project_dir.name
-                    try:
-                        current_version = get_project_schema_version(project_dir)
-
-                        if current_version < latest_version:
-                            click.echo(
-                                f"  {project_id}: v{current_version} → v{latest_version}...",
-                                err=False,
-                                nl=False,
-                            )
-
-                            # Backup project database
-                            project_db = project_dir / "project.sqlite"
-                            if project_db.exists():
-                                backup_path = backup_database(
-                                    project_db, backup_dir, f"{project_id}_backup.sqlite"
-                                )
-
-                            # Run migration
-                            try:
-                                run_alembic_upgrade_project(project_dir, "head")
-
-                                # Run integrity check
-                                is_ok, error = run_integrity_check(project_dir)
-                                if is_ok:
-                                    click.echo(" ✓", err=False)
-
-                                    # Record version in catalogue (will be done by caller)
-                                    with engine.connect() as conn:
-                                        conn.execute(
-                                            text("""
-                                                UPDATE project_directory
-                                                SET project_schema_version = :version
-                                                WHERE id = :id
-                                            """),
-                                            {"version": latest_version, "id": project_id},
-                                        )
-                                        conn.commit()
-                                else:
-                                    click.echo(f" ✗ (integrity check failed: {error})", err=False)
-                                    all_success = False
-
-                                    # Restore from backup if available
-                                    if project_db.exists():
-                                        restore_database(backup_path, project_db)
-                                        click.echo("    Restored from backup", err=False)
-                            except Exception as e:
-                                click.echo(f" ✗ ({e})", err=False)
-                                all_success = False
-
-                                # Restore from backup if available
-                                if project_db.exists():
-                                    restore_database(backup_path, project_db)
-                                    click.echo("    Restored from backup", err=False)
-                        else:
-                            click.echo(f"  {project_id}: v{current_version} (current)", err=False)
-                    except Exception as e:
-                        click.echo(f"  {project_id}: ✗ ({e})", err=True)
-                        all_success = False
+            if version >= 7:
+                acquire_barrier()
+                check_barrier()
             else:
-                click.echo("  No projects directory found", err=False)
+                with engine.connect() as conn:
+                    if (
+                        version >= 4
+                        and conn.execute(
+                            text("""
+                        SELECT COUNT(*) FROM system_leases
+                        WHERE holder_id IS NOT NULL AND julianday(expires_at)>julianday('now')
+                    """)
+                        ).scalar_one()
+                    ):
+                        raise RuntimeError("A legacy maintenance lease is still held")
+                    # Even offline, an abandoned writer must be resolved explicitly.
+                    if (
+                        version >= 6
+                        and conn.execute(text("SELECT COUNT(*) FROM active_writers")).scalar_one()
+                    ):
+                        raise RuntimeError(
+                            "Active writers remain; recover registrations offline first"
+                        )
 
-        finally:
-            # Release maintenance lease
+            backup_dir = (
+                root
+                / "backup_staging"
+                / (f"migrate-{datetime.now(timezone.utc):%Y%m%d_%H%M%S}-{owner}")
+            )
+            click.echo("Migrating catalogue...")
+            catalog_backup = backup_database(catalog_path, backup_dir, "catalog_backup.sqlite")
+            click.echo(f"  Backup: {catalog_backup}")
+            if version >= 7:
+                check_barrier()
             try:
-                release_lease(session, "maintenance", lease_id)
-                click.echo("", err=False)
-                click.echo("✓ Maintenance lock released", err=False)
-            except Exception as e:
-                click.echo(f"✗ Could not release maintenance lock: {e}", err=True)
+                # SQLite DDL is transactional when BEGIN is explicit. Operational
+                # writes may occur before this lock is acquired; rolling back this
+                # transaction preserves them instead of restoring a stale snapshot.
+                with engine.begin() as migration_connection:
+                    migration_connection.execute(text("BEGIN IMMEDIATE"))
+                    run_alembic_upgrade(catalog_path, "head", connection=migration_connection)
+                    if migration_connection.execute(text("PRAGMA integrity_check")).all() != [
+                        ("ok",)
+                    ]:
+                        raise RuntimeError("Catalogue integrity check failed")
+                    revision = migration_connection.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar_one()
+                    if int(revision.split("_")[0]) != expected:
+                        raise RuntimeError("Catalogue schema did not reach the expected version")
+            except Exception:
+                click.echo(
+                    "Catalogue migration failed; transaction rolled back, backup retained",
+                    err=True,
+                )
+                raise
+            if version < 7:
+                # The confirmed offline migration has now installed the barrier.
+                acquire_barrier()
+            check_barrier()
+            click.echo("  Catalogue upgraded")
 
-            session.close()
+            with engine.connect() as conn:
+                projects = conn.execute(
+                    text("""
+                    SELECT id, relative_path, project_schema_version
+                    FROM project_directory
+                    WHERE state_code NOT IN ('deleting', 'provisioning', 'deleted')
+                    ORDER BY id
+                """)
+                ).fetchall()
 
-        # Final status
-        click.echo("", err=False)
-        if all_success:
-            click.echo("Migration completed successfully", err=False)
-        else:
-            click.echo("Migration completed with errors", err=True)
-            sys.exit(1)
-
-    except Exception as e:
-        click.echo(f"Error: {e}", err=True)
+            latest = get_latest_project_schema_version()
+            all_success = True
+            click.echo(f"Migrating projects ({len(projects)})...")
+            for project_id, relative_path, recorded_version in projects:
+                check_barrier()
+                backup_path: Path | None = None
+                project_db: Path | None = None
+                try:
+                    project_dir = validate_contained_path(root, Path(relative_path))
+                    project_db = validate_contained_path(project_dir, Path("project.sqlite"))
+                    if not project_db.is_file():
+                        raise RuntimeError("Project database not found")
+                    current = get_project_schema_version(project_dir)
+                    if current > latest:
+                        raise RuntimeError("Project schema is newer than this installation")
+                    if current < latest:
+                        backup_path = backup_database(
+                            project_db, backup_dir, f"{uuid4()}_project_backup.sqlite"
+                        )
+                        click.echo(f"  {project_id} backup: {backup_path}")
+                        check_barrier()
+                        run_alembic_upgrade_project(project_dir, "head")
+                    is_ok, error = run_integrity_check(project_dir)
+                    if not is_ok or get_project_schema_version(project_dir) != latest:
+                        raise RuntimeError(
+                            f"Project verification failed: {error or 'schema mismatch'}"
+                        )
+                    check_barrier()
+                    with engine.begin() as conn:
+                        conn.execute(
+                            text("""
+                            UPDATE project_directory SET project_schema_version=:version
+                            WHERE id=:id
+                        """),
+                            {"version": latest, "id": project_id},
+                        )
+                    click.echo(f"  {project_id}: v{current} -> v{latest}")
+                except Exception as exc:
+                    all_success = False
+                    check_barrier()
+                    if backup_path is not None and project_db is not None:
+                        restore_database(backup_path, project_db)
+                        click.echo(f"  {project_id}: restored from backup", err=True)
+                    check_barrier()
+                    with engine.begin() as conn:
+                        if recorded_version == latest:
+                            conn.execute(
+                                text("""
+                                UPDATE project_directory SET state_code='error'
+                                WHERE id=:id
+                            """),
+                                {"id": project_id},
+                            )
+                        # Older versions remain unavailable via the schema gate,
+                        # preserving their previous ready/archived state for retry.
+                    click.echo(f"  {project_id}: failed ({exc})", err=True)
+            if not all_success:
+                raise RuntimeError("Migration completed with errors")
+        click.echo("Migration completed successfully")
+    except Exception as exc:
+        click.echo(f"Migration failed: {exc}", err=True)
         sys.exit(1)
+    finally:
+        if lock_acquired:
+            lock_path.unlink()
 
 
 @main.command()

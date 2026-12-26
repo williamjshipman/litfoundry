@@ -11,12 +11,32 @@ import HomePage from '/frontend/js/pages/home-page.js';
 import SignInPage from '/frontend/js/pages/sign-in-page.js';
 import PasswordChangePage from '/frontend/js/pages/password-change-page.js';
 import NewProjectPage from '/frontend/js/pages/new-project-page.js';
+import SetupPage from '/frontend/js/pages/setup-page.js';
+import AdminAuthenticationPage from '/frontend/js/pages/admin-authentication-page.js';
+import AdminUsersPage from '/frontend/js/pages/admin-users-page.js';
+import AdminAuditPage from '/frontend/js/pages/admin-audit-page.js';
+import AdminLogsPage from '/frontend/js/pages/admin-logs-page.js';
+import AdminSystemPage from '/frontend/js/pages/admin-system-page.js';
 import AboutPage from '/frontend/js/pages/about-page.js';
 import { ProjectWorkspacePage } from '/frontend/js/pages/project-workspace-page.js';
 
 /**
  * Router component that handles client-side routing
  */
+const adminRoutes = {
+  '/admin': AdminUsersPage,
+  '/admin/users': AdminUsersPage,
+  '/admin/authentication': AdminAuthenticationPage,
+  '/admin/audit': AdminAuditPage,
+  '/admin/logs': AdminLogsPage,
+  '/admin/system': AdminSystemPage,
+};
+
+const NotFoundPage = () => h('section', [
+  h('h1', { class: 'text-2xl font-bold' }, 'Page Not Found'),
+  h('a', { href: '/', class: 'text-blue-600 underline' }, 'Back to Home'),
+]);
+
 const RouterComponent = defineComponent({
   name: 'RouterView',
   setup() {
@@ -28,13 +48,17 @@ const RouterComponent = defineComponent({
     // Update the current component based on the route
     const updateRoute = async () => {
       const path = window.location.pathname;
-      
+
       // Find the matching route
       let component = null;
       let params = {};
       
       if (path === '/') {
         component = HomePage;
+      } else if (path === '/setup') {
+        component = SetupPage;
+      } else if (Object.hasOwn(adminRoutes, path)) {
+        component = adminRoutes[path];
       } else if (path === '/about') {
         component = AboutPage;
       } else if (path === '/sign-in') {
@@ -52,9 +76,9 @@ const RouterComponent = defineComponent({
         }
       }
       
-      // Default to home page for unknown routes
+      // Render an explicit not-found screen for unknown routes
       if (!component) {
-        component = HomePage;
+        component = NotFoundPage;
       }
       
       currentRoute.value = path;
@@ -92,13 +116,38 @@ const RouterComponent = defineComponent({
 /**
  * Root component - the SPA shell
  */
-function AppShell() {
+const AppShell = defineComponent({
+  setup() {
+    const isAdmin = ref(false);
+    onMounted(async () => {
+      if (apiClient.getCSRFToken()) {
+        try {
+          const account = await apiClient.get('/auth/me', { _skipAuthRefresh: true });
+          isAdmin.value = account.role === 'admin' || account.user?.role === 'admin';
+        } catch {
+          // Individual protected screens handle authentication errors.
+        }
+      }
+    });
+    return () => renderShell(isAdmin.value);
+  },
+});
+
+function renderShell(isAdmin) {
   return h('div', { class: 'app-container' }, [
     h('header', { class: 'navbar border-b border-gray-200 shadow' }, [
       h('div', { class: 'max-w-7xl mx-auto px-4 py-4' }, [
         h('h1', { class: 'text-2xl font-bold text-gray-900' }, 'LitFoundry'),
         h('p', { class: 'text-sm text-gray-600' }, document.getElementById('app')?.dataset.productTagline),
-        h('nav', { 'aria-label': 'Application' }, [
+        h('nav', { 'aria-label': 'Application', class: 'flex gap-3 flex-wrap' }, [
+          h('a', { href: '/', class: 'text-blue-600' }, 'Home'),
+          ...(isAdmin ? [
+            h('a', { href: '/admin/users', class: 'text-blue-600' }, 'Users'),
+            h('a', { href: '/admin/authentication', class: 'text-blue-600' }, 'Authentication'),
+            h('a', { href: '/admin/audit', class: 'text-blue-600' }, 'Audit'),
+            h('a', { href: '/admin/logs', class: 'text-blue-600' }, 'Logs'),
+            h('a', { href: '/admin/system', class: 'text-blue-600' }, 'System'),
+          ] : []),
           h('a', { href: '/about', class: 'router-link text-blue-600',
             onClick: (event) => {
               if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

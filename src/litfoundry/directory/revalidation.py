@@ -10,6 +10,7 @@ the background job framework (m2-background-jobs) once it is available.
 import json
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TypedDict
 
 from sqlalchemy import and_
@@ -32,12 +33,18 @@ class RevalidationResult(TypedDict):
     errors: list[str]
 
 
-def run_ad_revalidation(db_session: Session) -> RevalidationResult:
+def run_ad_revalidation(
+    db_session: Session, *, data_root: Path | str | None = None
+) -> RevalidationResult:
     """Run periodic revalidation of all active AD-bound users.
 
     Checks each user's account state in the directory:
     - If disabled, locked, deleted, or SID changed: revoke sessions via session_version
     - Update last_directory_success_at on successful domain contact
+
+    Args:
+        db_session: Catalogue session
+        data_root: Explicit configured data root for non-Flask worker processes
 
     Returns:
         dict with keys:
@@ -65,9 +72,9 @@ def run_ad_revalidation(db_session: Session) -> RevalidationResult:
         ):
             raise ValueError("AD service account credentials are not configured")
         service_account_dn = ad_config.service_account_username
-        password = decrypt_secret(ad_config.service_account_password_encrypted)
+        password = decrypt_secret(ad_config.service_account_password_encrypted, data_root=data_root)
         ca_bundle_pem = (
-            decrypt_secret(ad_config.ca_bundle_pem_encrypted)
+            decrypt_secret(ad_config.ca_bundle_pem_encrypted, data_root=data_root)
             if ad_config.ca_bundle_pem_encrypted
             else None
         )

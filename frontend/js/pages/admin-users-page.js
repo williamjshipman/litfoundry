@@ -5,6 +5,8 @@
 
 import { h, ref, reactive } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
+import { apiClient } from '/frontend/js/api-client.js';
+
 export default {
   name: 'AdminUsersPage',
   setup() {
@@ -28,85 +30,45 @@ export default {
 
     const loadUsers = async () => {
       loading.value = true;
+      error.value = '';
       try {
-        const response = await fetch('/api/v1/admin/users', {
-          credentials: 'include',
-        });
-        if (response.ok) {
-          users.value = await response.json();
-        }
+        users.value = await apiClient.get('/admin/users');
       } catch (err) {
-        error.value = 'Failed to load users';
+        error.value = err.message || 'Failed to load users';
       } finally {
         loading.value = false;
       }
     };
 
     const createUser = async () => {
+      error.value = '';
       try {
         if (createMode.value === 'local') {
-          const response = await fetch('/api/v1/admin/users', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ username: newUser.username, password: newUser.password, role: newUser.role, account_type: 'local' }),
-          });
-          if (response.ok) {
-            newUser.username = '';
-            newUser.password = '';
-            newUser.role = 'user';
-            showCreateForm.value = false;
-            createMode.value = 'local';
-            await loadUsers();
-          } else {
-            const data = await response.json();
-            error.value = data.message || 'Failed to create user';
-          }
+          await apiClient.post('/admin/users', { ...newUser });
+          newUser.username = '';
+          newUser.password = '';
         } else {
-          // AD user creation
-          const response = await fetch('/api/v1/admin/users', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({
-              samaccountname: adUser.samaccountname,
-              upn: adUser.upn,
-              sid: adUser.sid,
-              role: adUser.role,
-              account_type: 'active_directory',
-            }),
-          });
-          if (response.ok) {
-            adUser.samaccountname = '';
-            adUser.upn = '';
-            adUser.sid = '';
-            adUser.role = 'user';
-            showCreateForm.value = false;
-            createMode.value = 'local';
-            await loadUsers();
-          } else {
-            const data = await response.json();
-            error.value = data.message || 'Failed to create AD user';
-          }
+          if (!adUser.sid) return;
+          await apiClient.post('/admin/users', { ...adUser });
+          adUser.samaccountname = '';
+          adUser.upn = '';
+          adUser.sid = '';
         }
+        showCreateForm.value = false;
+        createMode.value = 'local';
+        await loadUsers();
       } catch (err) {
-        error.value = 'Failed to create user';
+        error.value = err.message || 'Failed to create user';
       }
     };
 
     const toggleUserActive = async (user) => {
+      if (user.active && !confirm('Disable account ' + user.username + '?')) return;
       try {
-        const response = await fetch(`/api/v1/admin/users/${user.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ active: !user.active }),
-        });
-        if (response.ok) {
-          await loadUsers();
-        }
+        await apiClient.patch('/admin/users/' + user.id, { active: !user.active });
+        await loadUsers();
       } catch (err) {
-        error.value = 'Failed to update user';
+        error.value = err.message || 'Failed to update user';
       }
     };
 
@@ -115,66 +77,44 @@ export default {
       try {
         const password = prompt('Enter new password:');
         if (!password) return;
-        const response = await fetch(`/api/v1/admin/users/${selectedUser.value.id}/reset-password`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ password }),
-        });
-        if (response.ok) {
-          showResetConfirm.value = false;
-          await loadUsers();
-        }
+        await apiClient.post('/admin/users/' + selectedUser.value.id + '/reset-password', { password });
+        showResetConfirm.value = false;
+        await loadUsers();
       } catch (err) {
-        error.value = 'Failed to reset password';
+        error.value = err.message || 'Failed to reset password';
       }
     };
 
     const revokeSessions = async () => {
       if (!selectedUser.value) return;
       try {
-        const response = await fetch(`/api/v1/admin/users/${selectedUser.value.id}/revoke-sessions`, {
-          method: 'POST',
-          credentials: 'include',
-        });
-        if (response.ok) {
-          showRevokeConfirm.value = false;
-          await loadUsers();
-        }
+        await apiClient.post('/admin/users/' + selectedUser.value.id + '/revoke-sessions');
+        showRevokeConfirm.value = false;
+        await loadUsers();
       } catch (err) {
-        error.value = 'Failed to revoke sessions';
+        error.value = err.message || 'Failed to revoke sessions';
       }
     };
 
     const resolveAdUser = async () => {
       resolveError.value = '';
-      if (!adUser.samaccountname && !adUser.upn) {
+      adUser.sid = '';
+      const identifier = (adUser.upn || adUser.samaccountname).trim();
+      if (!identifier) {
         resolveError.value = 'Enter sAMAccountName or UPN';
         return;
       }
-
       try {
-        const response = await fetch('/api/v1/admin/ad-directory/resolve-user', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({
-            samaccountname: adUser.samaccountname,
-            upn: adUser.upn,
-          }),
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          adUser.samaccountname = data.samaccountname || '';
-          adUser.upn = data.upn || '';
-          adUser.sid = data.sid || '';
-        } else {
-          const data = await response.json();
-          resolveError.value = data.message || 'Failed to resolve user';
+        const data = await apiClient.post('/admin/ad-directory/resolve-user', { identifier });
+        if (!data.enabled || !data.objectSid) {
+          resolveError.value = 'Directory account is unavailable or disabled';
+          return;
         }
+        adUser.samaccountname = data.sAMAccountName || '';
+        adUser.upn = data.userPrincipalName || '';
+        adUser.sid = data.objectSid;
       } catch (err) {
-        resolveError.value = 'An error occurred';
+        resolveError.value = err.message || 'Failed to resolve user';
       }
     };
 
@@ -244,7 +184,6 @@ export default {
                 class: 'w-full px-3 py-2 border rounded',
               }, [
                 h('option', { value: 'user' }, 'User'),
-                h('option', { value: 'admin' }, 'Admin'),
               ]),
               h('div', { class: 'flex gap-2' }, [
                 h('button', {
@@ -267,14 +206,14 @@ export default {
                     type: 'text',
                     placeholder: 'sAMAccountName (e.g., jsmith)',
                     value: adUser.samaccountname,
-                    onInput: (e) => (adUser.samaccountname = e.target.value),
+                    onInput: (e) => { adUser.samaccountname = e.target.value; adUser.upn = ''; adUser.sid = ''; },
                     class: 'w-full px-3 py-2 border rounded',
                   }),
                   h('input', {
                     type: 'text',
                     placeholder: 'UPN (e.g., jsmith@domain.com)',
                     value: adUser.upn,
-                    onInput: (e) => (adUser.upn = e.target.value),
+                    onInput: (e) => { adUser.upn = e.target.value; adUser.samaccountname = ''; adUser.sid = ''; },
                     class: 'w-full px-3 py-2 border rounded',
                   }),
                   resolveError.value && h('p', { class: 'text-red-600 text-sm' }, resolveError.value),
@@ -301,7 +240,6 @@ export default {
                 class: 'w-full px-3 py-2 border rounded',
               }, [
                 h('option', { value: 'user' }, 'User'),
-                h('option', { value: 'admin' }, 'Admin'),
               ]),
 
               h('div', { class: 'flex gap-2' }, [

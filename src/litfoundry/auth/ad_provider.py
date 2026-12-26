@@ -80,6 +80,9 @@ class ActiveDirectoryProvider:
                     domain_controllers=json.loads(config.domain_controllers_json),
                     base_dn=config.base_dn,
                     tls_mode=config.tls_mode,
+                    ca_bundle_pem=decrypt_secret(config.ca_bundle_pem_encrypted)
+                    if config.ca_bundle_pem_encrypted
+                    else None,
                     connection_timeout=config.connection_timeout_seconds,
                     read_timeout=config.read_timeout_seconds,
                 )

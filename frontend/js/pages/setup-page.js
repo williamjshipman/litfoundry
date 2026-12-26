@@ -9,7 +9,6 @@ export default {
   name: 'SetupPage',
   setup() {
     const bootstrapToken = ref('');
-    const displayName = ref('');
     const password = ref('');
     const confirmPassword = ref('');
     const loading = ref(false);
@@ -22,7 +21,7 @@ export default {
         const response = await fetch('/api/v1/setup/status');
         if (response.ok) {
           setupStatus.value = await response.json();
-          if (setupStatus.value.complete) {
+          if (setupStatus.value.setup_required === false) {
             setupComplete.value = true;
           }
         }
@@ -35,7 +34,7 @@ export default {
       e.preventDefault();
       error.value = '';
 
-      if (!bootstrapToken.value || !displayName.value || !password.value) {
+      if (!bootstrapToken.value || !password.value) {
         error.value = 'All fields are required';
         return;
       }
@@ -56,8 +55,7 @@ export default {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            bootstrap_token: bootstrapToken.value,
-            display_name: displayName.value,
+            token: bootstrapToken.value,
             password: password.value,
           }),
         });
@@ -66,11 +64,11 @@ export default {
           setupComplete.value = true;
           // Redirect to login or main app after a delay
           setTimeout(() => {
-            window.location.href = '/';
+            window.location.href = '/sign-in';
           }, 2000);
         } else {
           const data = await response.json();
-          error.value = data.error || 'Setup failed';
+          error.value = data.message || 'Setup failed';
         }
       } catch (err) {
         error.value = 'Network error: ' + err.message;
@@ -81,18 +79,16 @@ export default {
 
     checkSetupStatus();
 
-    if (setupComplete.value) {
-      return () =>
+    const renderComplete = () =>
         h('div', { class: 'min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4' }, [
           h('div', { class: 'bg-white rounded-lg shadow-xl p-8 max-w-md w-full text-center' }, [
             h('h1', { class: 'text-2xl font-bold text-gray-900 mb-4' }, 'Setup Complete'),
             h('p', { class: 'text-gray-600 mb-4' }, 'Your LitFoundry instance has been configured.'),
-            h('p', { class: 'text-sm text-gray-500' }, 'Redirecting to login...'),
+            h('a', { href: '/sign-in', class: 'text-blue-600 underline' }, 'Sign in'),
           ]),
         ]);
-    }
 
-    return () =>
+    return () => setupComplete.value ? renderComplete() :
       h('div', { class: 'min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4' }, [
         h('div', { class: 'bg-white rounded-lg shadow-xl p-8 max-w-md w-full' }, [
           h('h1', { class: 'text-3xl font-bold text-gray-900 mb-2 text-center' }, 'LitFoundry'),
@@ -109,18 +105,6 @@ export default {
                 value: bootstrapToken.value,
                 onInput: (e) => { bootstrapToken.value = e.target.value; },
                 placeholder: 'Enter your bootstrap token',
-                disabled: loading.value,
-                class: 'w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500',
-              }),
-            ]),
-
-            h('div', { class: 'mb-4' }, [
-              h('label', { class: 'block text-sm font-medium text-gray-700 mb-1' }, 'Display Name'),
-              h('input', {
-                type: 'text',
-                value: displayName.value,
-                onInput: (e) => { displayName.value = e.target.value; },
-                placeholder: 'Administrator',
                 disabled: loading.value,
                 class: 'w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500',
               }),

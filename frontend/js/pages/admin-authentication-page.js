@@ -6,6 +6,8 @@
 
 import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
+import { apiClient } from '/frontend/js/api-client.js';
+
 export default {
   name: 'AdminAuthenticationPage',
   setup() {
@@ -20,156 +22,108 @@ export default {
     const formError = ref('');
     const formLoading = ref(false);
 
+    const fields = [
+      ['domain_name', 'Domain name'], ['netbios_name', 'NetBIOS name'],
+      ['upn_suffixes', 'UPN suffixes (comma-separated)'],
+      ['domain_controllers', 'Domain controllers (comma-separated)'],
+      ['base_dn', 'Base DN'], ['service_account_username', 'Service account username'],
+      ['service_account_password', 'Service account password', 'password'],
+      ['ca_bundle_pem', 'CA bundle PEM', 'textarea'],
+      ['connection_timeout_seconds', 'Connection timeout (seconds)', 'number'],
+      ['read_timeout_seconds', 'Read timeout (seconds)', 'number'],
+      ['revalidation_interval_minutes', 'Revalidation interval (minutes)', 'number'],
+      ['grace_period_minutes', 'Grace period (minutes)', 'number'],
+    ];
+    const beginEdit = () => {
+      formData.value = {
+        domain_name: '', netbios_name: '', upn_suffixes: [],
+        domain_controllers: [], base_dn: '', tls_mode: 'ldaps',
+        connection_timeout_seconds: 5, read_timeout_seconds: 10,
+        revalidation_interval_minutes: 15, grace_period_minutes: 60,
+        service_account_username: '', ...adConfig.value,
+        service_account_password: '', ca_bundle_pem: '',
+      };
+      for (const key of ['upn_suffixes', 'domain_controllers']) {
+        formData.value[key] = (formData.value[key] || []).join(', ');
+      }
+      formError.value = '';
+      editMode.value = true;
+    };
     const loadAdConfig = async () => {
       loading.value = true;
       try {
-        const response = await fetch('/api/v1/admin/ad-directory', {
-          credentials: 'include',
-        });
-        if (response.ok) {
-          const data = await response.json();
-          adConfig.value = data;
-          adEnabled.value = data.enabled || false;
-          formData.value = { ...data };
-        } else if (response.status === 404) {
-          // No AD configured yet
-          adConfig.value = null;
-          adEnabled.value = false;
-          formData.value = {
-            domain_name: '',
-            netbios_name: '',
-            upn_suffixes: [],
-            domain_controllers: [],
-            base_dn: '',
-            tls_mode: 'ldaps',
-            connection_timeout: 5,
-            read_timeout: 10,
-            revalidation_interval_minutes: 15,
-            grace_period_minutes: 60,
-            service_account_username: '',
-          };
-        }
+        adConfig.value = await apiClient.get('/admin/ad-directory');
+        adEnabled.value = adConfig.value?.enabled || false;
       } catch (err) {
-        console.error('Failed to load AD config', err);
+        formError.value = err.message || 'Failed to load AD configuration';
       } finally {
         loading.value = false;
       }
     };
-
     const handleTestConnection = async () => {
       testLoading.value = true;
       testError.value = '';
       testResults.value = null;
-
       try {
-        const response = await fetch('/api/v1/admin/ad-directory/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-        });
-
-        if (response.ok) {
-          testResults.value = await response.json();
-        } else {
-          const data = await response.json();
-          testError.value = data.message || 'Test failed';
-        }
+        testResults.value = await apiClient.post('/admin/ad-directory/test');
+        await loadAdConfig();
       } catch (err) {
-        testError.value = 'An error occurred during testing';
+        testError.value = err.message || 'Connection test failed';
       } finally {
         testLoading.value = false;
       }
     };
-
     const handleSaveConfig = async () => {
       formLoading.value = true;
       formError.value = '';
-
       try {
-        const payload = { ...formData.value };
-        // Remove password if empty (client-side, server won't accept empty password)
-        if (!payload.service_account_password) {
-          delete payload.service_account_password;
+        const payload = {};
+        for (const [key, , type] of fields) {
+          const value = formData.value[key];
+          if (key === 'service_account_password' || key === 'ca_bundle_pem') {
+            if (!value) continue;
+          }
+          payload[key] = type === 'number' ? Number(value) : value;
         }
-
-        const response = await fetch('/api/v1/admin/ad-directory', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify(payload),
-        });
-
-        if (response.ok) {
-          adConfig.value = await response.json();
-          adEnabled.value = adConfig.value.enabled || false;
-          editMode.value = false;
-          // Clear password field
-          formData.value.service_account_password = '';
-        } else {
-          const data = await response.json();
-          formError.value = data.message || 'Failed to save configuration';
+        for (const key of ['upn_suffixes', 'domain_controllers']) {
+          payload[key] = payload[key].split(',').map(item => item.trim()).filter(Boolean);
         }
+        payload.tls_mode = formData.value.tls_mode;
+        await apiClient.put('/admin/ad-directory', payload);
+        formData.value.service_account_password = '';
+        formData.value.ca_bundle_pem = '';
+        testResults.value = null;
+        editMode.value = false;
+        await loadAdConfig();
       } catch (err) {
-        formError.value = 'An error occurred';
+        formError.value = err.message || 'Failed to save AD configuration';
       } finally {
         formLoading.value = false;
       }
     };
-
     const handleToggleEnabled = async () => {
+      if (adEnabled.value && !confirm('Disable Active Directory sign-in?')) return;
       formLoading.value = true;
       formError.value = '';
-
       try {
-        const payload = { ...adConfig.value, enabled: !adEnabled.value };
-        delete payload.service_account_password; // Never send password on toggle
-
-        const response = await fetch('/api/v1/admin/ad-directory', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify(payload),
-        });
-
-        if (response.ok) {
-          adConfig.value = await response.json();
-          adEnabled.value = adConfig.value.enabled || false;
-        } else {
-          const data = await response.json();
-          formError.value = data.message || 'Failed to toggle AD';
-        }
+        await apiClient.put('/admin/ad-directory', { enabled: !adEnabled.value });
+        await loadAdConfig();
       } catch (err) {
-        formError.value = 'An error occurred';
+        formError.value = err.message || 'Failed to toggle AD';
       } finally {
         formLoading.value = false;
       }
     };
-
     const handleDeleteConfig = async () => {
-      if (!confirm('Are you sure you want to remove the Active Directory configuration?')) {
-        return;
-      }
-
+      if (!confirm('Are you sure you want to remove the Active Directory configuration?')) return;
       formLoading.value = true;
       formError.value = '';
-
       try {
-        const response = await fetch('/api/v1/admin/ad-directory', {
-          method: 'DELETE',
-          credentials: 'include',
-        });
-
-        if (response.ok) {
-          adConfig.value = null;
-          adEnabled.value = false;
-          testResults.value = null;
-          formError.value = '';
-        } else {
-          const data = await response.json();
-          formError.value = data.message || 'Failed to delete configuration';
-        }
+        await apiClient.delete('/admin/ad-directory');
+        testResults.value = null;
+        await loadAdConfig();
       } catch (err) {
-        formError.value = 'An error occurred';
+        formError.value = err.message || 'Failed to delete configuration';
       } finally {
         formLoading.value = false;
       }
@@ -205,6 +159,29 @@ export default {
             ]),
           ]),
 
+          formError.value && h('div', { role: 'alert', class: 'text-red-700' }, formError.value),
+          !adConfig.value && !editMode.value && h('button', { onClick: beginEdit }, 'Configure Active Directory'),
+          editMode.value && h('form', {
+            class: 'grid gap-3 bg-white rounded p-6',
+            onSubmit: event => { event.preventDefault(); handleSaveConfig(); },
+          }, [
+            ...fields.map(([key, label, type]) => h('label', { class: 'block' }, [
+              h('span', label),
+              h(type === 'textarea' ? 'textarea' : 'input', {
+                type: type || 'text',
+                class: 'block w-full border rounded px-3 py-2',
+                value: formData.value[key],
+                onInput: event => { formData.value[key] = event.target.value; },
+              }),
+            ])),
+            h('label', ['TLS mode', h('select', {
+              value: formData.value.tls_mode,
+              onChange: event => { formData.value.tls_mode = event.target.value; },
+            }, [h('option', { value: 'ldaps' }, 'LDAPS'), h('option', { value: 'starttls' }, 'StartTLS')])]),
+            h('button', { type: 'submit', disabled: formLoading.value }, 'Save Configuration'),
+            h('button', { type: 'button', onClick: () => { formData.value = {}; editMode.value = false; } }, 'Cancel'),
+          ]),
+
           // Configuration section
           adConfig.value && !editMode.value && h('div', { class: 'bg-white p-6 rounded-lg shadow' }, [
             h('h2', { class: 'text-2xl font-bold mb-4' }, 'Configuration'),
@@ -218,7 +195,7 @@ export default {
             ]),
             h('div', { class: 'space-x-2' }, [
               h('button', {
-                onClick: () => (editMode.value = true),
+                onClick: beginEdit,
                 class: 'px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700',
               }, 'Edit'),
               h('button', {
@@ -244,16 +221,13 @@ export default {
           // Test results
           testResults.value && h('div', { class: 'bg-blue-50 p-6 rounded-lg border border-blue-200' }, [
             h('h3', { class: 'text-lg font-bold mb-4 text-blue-900' }, 'Connection Test Results'),
+            h('p', testResults.value.message || (testResults.value.success ? 'Connection successful' : 'Connection failed')),
             h('div', { class: 'space-y-2 text-sm' }, [
-              testResults.value.controllers && h('div', { class: 'space-y-1' }, [
+              testResults.value.checks && h('div', { class: 'space-y-1' }, [
                 h('strong', 'Domain Controllers:'),
-                testResults.value.controllers.map((ctrl) =>
-                  h('p', { class: 'ml-4' }, `${ctrl.hostname}: ${ctrl.status}`)
+                testResults.value.checks.map(ctrl =>
+                  h('p', { class: 'ml-4' }, ctrl.controller + ': ' + (ctrl.success ? 'Passed' : 'Failed'))
                 ),
-              ]),
-              testResults.value.service_account && h('p', [
-                h('strong', 'Service Account: '),
-                testResults.value.service_account.status,
               ]),
             ]),
           ]),

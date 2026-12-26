@@ -5,6 +5,8 @@
 
 import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
+import { apiClient } from '/frontend/js/api-client.js';
+
 export default {
   name: 'AdminAuditPage',
   setup() {
@@ -20,11 +22,8 @@ export default {
         if (actionFilter.value) url += `&action=${actionFilter.value}`;
         if (resourceTypeFilter.value) url += `&resource_type=${resourceTypeFilter.value}`;
 
-        const response = await fetch(url, { credentials: 'include' });
-        if (response.ok) {
-          const data = await response.json();
-          events.value = data.events || [];
-        }
+        const data = await apiClient.get(url);
+        events.value = data.events || [];
       } catch (err) {
         console.error('Failed to load audit events', err);
       } finally {

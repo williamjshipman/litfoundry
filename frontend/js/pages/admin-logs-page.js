@@ -3,7 +3,9 @@
  * Views application logs with filtering by level, process, and request_id.
  */
 
-import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { h, ref, onUnmounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+
+import { apiClient } from '/frontend/js/api-client.js';
 
 export default {
   name: 'AdminLogsPage',
@@ -23,11 +25,8 @@ export default {
         if (processFilter.value) url += `&process=${processFilter.value}`;
         if (requestIdFilter.value) url += `&request_id=${requestIdFilter.value}`;
 
-        const response = await fetch(url, { credentials: 'include' });
-        if (response.ok) {
-          const data = await response.json();
-          logs.value = (data.logs || []).reverse(); // Most recent first
-        }
+        const data = await apiClient.get(url);
+        logs.value = (data.logs || []).reverse(); // Most recent first
       } catch (err) {
         console.error('Failed to load logs', err);
       } finally {
@@ -51,7 +50,7 @@ export default {
     // Auto-refresh every 5 seconds if enabled
     if (autoRefresh.value) {
       const interval = setInterval(loadLogs, 5000);
-      // Cleanup on unmount would happen here in a real component
+      onUnmounted(() => clearInterval(interval));
     }
 
     return () =>

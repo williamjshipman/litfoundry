@@ -112,5 +112,32 @@ class TestWorkerAndSupervisor:
                 engine.dispose()
 
 
+def test_supervisor_inherits_output_for_server_and_workers(tmp_path, monkeypatch):
+    """Supervisor must never leave bounded, undrained child output pipes."""
+    from unittest.mock import Mock
+
+    from litfoundry.jobs.worker import Supervisor
+
+    supervisor = Supervisor(tmp_path, num_workers=2)
+    processes = []
+
+    def popen(command, **kwargs):
+        assert kwargs.get("stdout") is None
+        assert kwargs.get("stderr") is None
+        process = Mock()
+        process.poll.return_value = 0
+        processes.append(command)
+        return process
+
+    monkeypatch.setattr("litfoundry.jobs.worker.subprocess.Popen", popen)
+    monkeypatch.setattr("litfoundry.jobs.worker.signal.signal", lambda *_args: None)
+    monkeypatch.setattr(
+        "litfoundry.jobs.worker.time.sleep",
+        lambda _seconds: setattr(supervisor, "_running", False),
+    )
+    supervisor.run()
+    assert [command[3] for command in processes] == ["serve", "worker", "worker"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
