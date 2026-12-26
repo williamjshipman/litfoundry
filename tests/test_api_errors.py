@@ -129,3 +129,108 @@ def test_request_id_persistence(client):
 
     # Each request should have its own unique ID
     assert request_id_1 != request_id_2
+
+
+def test_method_not_allowed_preserves_allow_header(client):
+    """A real API route with a wrong method retains its JSON 405 and Allow."""
+    response = client.post("/api/v1/health/live", headers={"Origin": "http://localhost"})
+    assert response.status_code == 405
+    assert response.is_json
+    assert response.json["code"] == "METHOD_NOT_ALLOWED"
+    assert response.json["request_id"] == response.headers["X-Request-ID"]
+    assert "GET" in response.headers["Allow"].split(", ")
+
+    # The SPA catch-all must not turn a wrong method on a POST-only API
+    # route into a fake 404 or add GET to its allowed methods.
+    response = client.get("/api/v1/auth/login")
+    assert response.status_code == 405
+    assert response.json["code"] == "METHOD_NOT_ALLOWED"
+    assert response.json["request_id"] == response.headers["X-Request-ID"]
+    assert "POST" in response.headers["Allow"].split(", ")
+    assert "GET" not in response.headers["Allow"].split(", ")
+    for method in ("GET", "POST", "PUT"):
+        response = client.open(
+            "/api/v1/nonexistent", method=method, headers={"Origin": "http://localhost"}
+        )
+        assert response.status_code == 404
+        assert response.json["code"] == "NOT_FOUND"
+        assert response.json["request_id"] == response.headers["X-Request-ID"]
+
+
+def test_http_exceptions_preserve_headers_and_sanitize_description(client):
+    """Framework exceptions retain their status, protocol headers and no secrets."""
+    from flask import request
+    from werkzeug.datastructures import WWWAuthenticate
+    from werkzeug.exceptions import TooManyRequests, Unauthorized
+
+    @client.application.route("/api/v1/test-auth-challenge")
+    def auth_challenge():
+        raise Unauthorized(
+            "sensitive /private/file",
+            www_authenticate=WWWAuthenticate("Basic", {"realm": "test"}),
+        )
+
+    @client.application.route("/api/v1/test-throttle")
+    def throttle():
+        raise TooManyRequests("sensitive SQL", retry_after=7)
+
+    @client.application.route("/api/v1/test-json-type", methods=["POST"])
+    def json_type():
+        return request.get_json()
+
+    for path, status, code, headers in (
+        (
+            "/api/v1/test-auth-challenge",
+            401,
+            "UNAUTHENTICATED",
+            {"WWW-Authenticate": WWWAuthenticate("Basic", {"realm": "test"}).to_header()},
+        ),
+        ("/api/v1/test-throttle", 429, "RATE_LIMITED", {"Retry-After": "7"}),
+    ):
+        response = client.get(path)
+        assert response.status_code == status
+        assert response.is_json and response.json["code"] == code
+        assert response.json["request_id"] == response.headers["X-Request-ID"]
+        assert "sensitive" not in response.json["message"]
+        for key, value in headers.items():
+            assert response.headers[key] == value
+
+    response = client.post(
+        "/api/v1/test-json-type",
+        data="text",
+        content_type="text/plain",
+        headers={"Origin": "http://localhost"},
+    )
+    assert response.status_code == 415
+    assert response.json["code"] == "UNSUPPORTED_MEDIA_TYPE"
+    assert response.json["request_id"] == response.headers["X-Request-ID"]
+
+
+def test_non_api_method_not_allowed_retains_html(client):
+    """Only the API gains generic JSON exception handling."""
+    response = client.post("/", headers={"Origin": "http://localhost"})
+    assert response.status_code == 405
+    assert response.mimetype == "text/html"
+    assert "GET" in response.headers["Allow"].split(", ")
+
+
+def test_queue_health_denial_is_structured_after_real_login(app, client, db_session):
+    """An active ordinary user is denied with the common JSON error envelope."""
+    from uuid import uuid4
+
+    from litfoundry.auth import create_user_with_password
+
+    db_session.add(create_user_with_password(str(uuid4()), "operator", "RegularPass123"))
+    db_session.commit()
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": "operator", "password": "RegularPass123"},
+        headers={"Origin": "http://localhost"},
+    )
+    assert response.status_code == 200, response.json
+    response = client.get("/api/v1/jobs/queue/health")
+    assert response.status_code == 403
+    assert response.json["code"] == "FORBIDDEN"
+    assert response.json["message"] == "Admin access required"
+    assert response.json["request_id"] == response.headers["X-Request-ID"]
+    assert "running_count" not in response.json

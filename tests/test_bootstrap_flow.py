@@ -66,7 +66,9 @@ def test_app(test_db, temp_data_root):
 @pytest.fixture
 def client(test_app):
     """Flask test client."""
-    return test_app.test_client()
+    client = test_app.test_client()
+    client.environ_base["HTTP_ORIGIN"] = "http://localhost"
+    return client
 
 
 class TestSetupGate:

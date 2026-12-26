@@ -12,6 +12,7 @@ from sqlalchemy.orm import scoped_session
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import parse_offset_pagination
+from litfoundry.auth.password_policy import minimum_password_length, validate_password
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
 from litfoundry.catalog import AuditEvent, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
@@ -142,6 +143,7 @@ def update_auth_settings():
 
         # Update fields that were provided
         if "password_policy" in data:
+            minimum_password_length(data["password_policy"])
             settings.password_policy_json = json.dumps(data["password_policy"])
 
         if "access_token_minutes" in data:
@@ -297,7 +299,9 @@ def create_user():
                 )
 
             username = data.get("username", "").strip()
-            password = data.get("password", "")
+            password = validate_password(
+                data.get("password"), get_or_create_auth_settings(db_session).password_policy_json
+            )
 
             # Validate username
             if not username or len(username) > 255:
@@ -566,6 +570,7 @@ def update_user(user_id):
                         )
 
                     # Update the binding with new SID
+                    old_sid = existing_binding.sid
                     existing_binding.sid = new_sid
                     existing_binding.upn_normalized = (
                         rebind_data.get("upn", "").strip().lower()
@@ -593,7 +598,7 @@ def update_user(user_id):
                         action="rebind_user_ad",
                         resource_type="user",
                         resource_id=user_id,
-                        details=json.dumps({"old_sid": existing_binding.sid, "new_sid": new_sid}),
+                        details=json.dumps({"old_sid": old_sid, "new_sid": new_sid}),
                     )
 
                     return jsonify(
@@ -757,7 +762,10 @@ def reset_user_password(user_id):
         from litfoundry.auth import get_password_hasher
 
         hasher = get_password_hasher()
-        password_hash = hasher.hash(data["password"])
+        password = validate_password(
+            data.get("password"), get_or_create_auth_settings(db_session).password_policy_json
+        )
+        password_hash = hasher.hash(password)
         user.password_hash = password_hash
         user.must_change_password = True
         user.session_version += 1

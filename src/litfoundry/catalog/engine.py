@@ -137,9 +137,9 @@ def run_alembic_upgrade(
         from alembic import command
         from alembic.config import Config
 
-        current_file = Path(__file__)
-        project_root = current_file.parent.parent.parent.parent
-        migrations_dir = project_root / "migrations" / "catalog"
+        from litfoundry.resources import runtime_resource_root
+
+        migrations_dir = runtime_resource_root("migrations") / "catalog"
 
         alembic_cfg = Config(str(migrations_dir / "alembic.ini"))
 

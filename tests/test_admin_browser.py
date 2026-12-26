@@ -144,6 +144,12 @@ def test_browser_ad_configuration_and_user_resolution(admin_user_local, browser_
             page.get_by_role("button", name="Enable AD").click()
         assert enabled.value.ok and enabled.value.request.headers["x-csrf-token"]
         expect(page.get_by_text("Enabled", exact=True)).to_be_visible()
+        page.goto(browser_url + "/sign-in")
+        expect(page.get_by_role("radio", name="Active Directory")).to_be_checked()
+        expect(page.get_by_placeholder("DOMAIN\\username or user@domain.com")).to_be_visible()
+        page.get_by_role("radio", name="LitFoundry account").check()
+        expect(page.get_by_placeholder("username", exact=True)).to_be_visible()
+
         page.goto(browser_url + "/admin/users")
         page.get_by_role("button", name="Create User").click()
         page.get_by_role("radio", name="Active Directory").check()
@@ -171,3 +177,28 @@ def test_browser_ad_configuration_and_user_resolution(admin_user_local, browser_
         page.get_by_role("button", name="Remove Configuration").click()
     assert removed.value.ok and removed.value.request.headers["x-csrf-token"]
     expect(page.get_by_role("button", name="Configure Active Directory")).to_be_visible()
+
+
+def test_browser_system_uses_real_runtime_metadata(
+    app, admin_user_local, browser_page, browser_url
+):
+    """The admin screen shows actual runtime data and schema summaries, not placeholders."""
+    import platform
+
+    from litfoundry import __version__
+    from litfoundry.status import get_expected_catalogue_schema_version
+
+    app.config["LITFOUNDRY_RUN_MODE"] = "workstation"
+    app.config["LITFOUNDRY_TRUSTED_PROXIES"] = "127.0.0.1"
+    page = browser_page
+    _sign_in(page, browser_url)
+    with page.expect_response(lambda r: r.url.endswith("/health/ready")) as response:
+        page.goto(browser_url + "/admin/system")
+    payload = response.value.json()
+    assert response.value.ok and payload["system"]["version"] == __version__
+    assert payload["system"]["pythonVersion"] == platform.python_version()
+    assert payload["migrations"]["catalogue_current"] == get_expected_catalogue_schema_version()
+    expect(page.get_by_text("workstation", exact=True)).to_be_visible()
+    expect(page.get_by_text(platform.python_version(), exact=True)).to_be_visible()
+    expect(page.get_by_text("127.0.0.1", exact=True)).to_be_visible()
+    expect(page.get_by_text("Schema and Migration Status")).to_be_visible()

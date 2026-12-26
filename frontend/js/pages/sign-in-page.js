@@ -24,7 +24,8 @@ export default {
         });
         if (response.ok) {
           const data = await response.json();
-          availableMethods.value = data.methods || ['local'];
+          availableMethods.value = (data.methods || []).map(method => method.name).filter(Boolean);
+          if (!availableMethods.value.includes('local')) availableMethods.value.unshift('local');
           // If AD is available, select it as default; otherwise use local
           if (availableMethods.value.includes('active_directory')) {
             selectedProvider.value = 'active_directory';
@@ -89,7 +90,7 @@ export default {
       fetchAvailableMethods();
     });
 
-    const showMethodSelector = availableMethods.value.length > 1;
+
 
     return () =>
       h('div', { class: 'min-h-screen bg-gray-50 flex justify-center py-12 px-4' }, [
@@ -102,7 +103,7 @@ export default {
             error.value && h('div', { class: 'text-red-600 mb-4 p-2 bg-red-50 rounded' }, error.value),
             
             // Method selector (shown if AD is available)
-            showMethodSelector && h('div', { class: 'mb-6 border-b pb-4' }, [
+            availableMethods.value.length > 1 && h('div', { class: 'mb-6 border-b pb-4' }, [
               h('label', { class: 'block text-sm font-medium mb-2' }, 'Sign in with'),
               h('div', { class: 'space-y-2' }, [
                 h('label', { class: 'flex items-center' }, [

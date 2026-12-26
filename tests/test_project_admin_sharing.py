@@ -212,7 +212,9 @@ def test_browser_sharing_lookup_and_change_log(browser_page, browser_url, app, a
     project_id = _create(owner, headers)
     page = browser_page
     login = page.request.post(
-        browser_url + "/api/v1/auth/login", data={"username": "owner", "password": PASSWORD}
+        browser_url + "/api/v1/auth/login",
+        data={"username": "owner", "password": PASSWORD},
+        headers={"Origin": browser_url},
     )
     assert login.ok
     page.goto(browser_url + f"/projects/{project_id}")

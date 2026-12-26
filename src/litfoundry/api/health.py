@@ -1,8 +1,9 @@
 """Health check endpoints."""
 
 import os
+from pathlib import Path
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
 
 bp = Blueprint("health", __name__, url_prefix="/api/v1/health")
 
@@ -58,103 +59,48 @@ def ready():
     except (NoAuthorizationError, SQLAlchemyError):
         raise ApiError(code="FORBIDDEN", status=403, message="Admin access required") from None
 
-    try:
-        # Check data root is set and accessible
-        data_root = current_app.config.get("LITFOUNDRY_DATA_ROOT")
-        if not data_root:
-            return jsonify({"status": "not_ready", "reason": "Data root not configured"}), 503
+    # Share host-side checks and version summaries. Only expose after the
+    # administrator authorization above has completed.
+    from litfoundry.status import check_status
 
-        data_root_path = os.path.expandvars(str(data_root))
-        if not os.path.isdir(data_root_path):
-            return jsonify(
-                {"status": "not_ready", "reason": "Data root not found or not accessible"}
-            ), 503
+    root = current_app.config.get("LITFOUNDRY_DATA_ROOT")
+    if not root:
+        return jsonify({"status": "not_ready", "reason": "Data root not configured"}), 503
+    result = check_status(Path(os.path.expandvars(str(root))))
 
-        # Check catalogue database exists
-        catalogue_db = os.path.join(data_root_path, "catalog.sqlite")
-        if not os.path.isfile(catalogue_db):
-            return jsonify(
-                {"status": "not_ready", "reason": "Catalogue database not initialized"}
-            ), 503
+    # Configuration is explicitly allowlisted; never dump app.config.
+    def config_list(key: str) -> list[str]:
+        value = current_app.config.get(key, "")
+        return [part.strip() for part in str(value or "").split(",") if part.strip()]
 
-        # Check initialization marker file
-        initialized_marker = os.path.join(data_root_path, ".initialized")
-        if not os.path.isfile(initialized_marker):
-            return jsonify(
-                {"status": "not_ready", "reason": "Data root not fully initialized"}
-            ), 503
-
-        # Verify catalogue database is readable and has required schema
-        try:
-            import sqlite3
-
-            conn = sqlite3.connect(f"file:{catalogue_db}?mode=ro", uri=True, timeout=1)
-
-            # Check that schema_meta table exists (indicates migrations have been applied)
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'"
-            )
-            if not cursor.fetchone():
-                conn.close()
-                return jsonify(
-                    {
-                        "status": "not_ready",
-                        "reason": "Catalogue schema not initialized (missing schema_meta table)",
-                    }
-                ), 503
-
-            # Check that system_settings table exists
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='system_settings'"
-            )
-            if not cursor.fetchone():
-                conn.close()
-                return jsonify(
-                    {
-                        "status": "not_ready",
-                        "reason": "Catalogue schema incomplete (missing system_settings table)",
-                    }
-                ), 503
-
-            conn.close()
-        except Exception as e:
-            return jsonify(
-                {"status": "not_ready", "reason": f"Catalogue database error: {str(e)}"}
-            ), 503
-
-        # Check job queue health
-        job_queue = current_app.config.get("job_queue")
-        if job_queue:
-            health = job_queue.get_queue_health()
-            # Check if we have workers with active heartbeats
-            active_workers = [
-                w for w in health.get("worker_heartbeats", []) if w["status"] == "active"
-            ]
-            if not active_workers and health.get("running_count", 0) > 0:
-                # Jobs are running but no active workers detected
-                return jsonify({"status": "not_ready", "reason": "Job workers not responding"}), 503
-
-        # All checks passed
-        return jsonify(
-            {
-                "status": "ready",
-                "checks": {
-                    "data_root": "ok",
-                    "catalogue": "ok",
-                    "job_queue": "ok"
-                    if not job_queue
-                    or len(
-                        [
-                            w
-                            for w in job_queue.get_queue_health().get("worker_heartbeats", [])
-                            if w["status"] == "active"
-                        ]
-                    )
-                    > 0
-                    else "stale",
-                },
-            }
-        ), 200
-    except Exception as e:
-        return jsonify({"status": "not_ready", "reason": f"Unexpected error: {str(e)}"}), 503
+    diagnostics = {
+        "version": result["version"],
+        "pythonVersion": result["python_version"],
+        "framework": result["framework"],
+        "database": result["database"],
+        "runMode": current_app.config.get("LITFOUNDRY_RUN_MODE") or "not configured",
+        "hostname": request.host,
+        "environment": "testing"
+        if current_app.testing
+        else "development"
+        if current_app.debug
+        else "production",
+        "trustedProxies": config_list("LITFOUNDRY_TRUSTED_PROXIES"),
+        "allowedHosts": config_list("LITFOUNDRY_ALLOWED_HOSTS"),
+        "port": current_app.config.get("LITFOUNDRY_PORT"),
+    }
+    ready_status = result["healthy"]
+    checks = result["checks"]
+    failures = [
+        check.get("reason", name) for name, check in checks.items() if check["status"] == "failed"
+    ]
+    return jsonify(
+        {
+            "status": "ready" if ready_status else "not_ready",
+            "checks": {name: check["status"] for name, check in checks.items()},
+            "checkDetails": checks,
+            "system": diagnostics,
+            "migrations": result["migrations"],
+            **({"reason": "; ".join(failures)} if failures else {}),
+        }
+    ), 200 if ready_status else 503

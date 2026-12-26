@@ -1,7 +1,12 @@
 """System status checking for LitFoundry."""
 
+import json
+import platform
 import shutil
 import sqlite3
+from collections import Counter
+from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -19,21 +24,14 @@ def get_catalogue_schema_version(catalogue_db: Path) -> int:
 
     """
     try:
-        conn = sqlite3.connect(str(catalogue_db))
-        cursor = conn.cursor()
-
-        # Get the latest version from alembic_version table
-        cursor.execute("SELECT version_num FROM alembic_version ORDER BY version_num DESC LIMIT 1")
-        row = cursor.fetchone()
-        conn.close()
-
-        if not row:
-            return 0
-
-        # Extract version number from revision ID
-        version_str = row[0].split("_")[0]
-        return int(version_str)
-    except Exception:
+        with closing(
+            sqlite3.connect(catalogue_db.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
+            rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+            if len(rows) != 1:
+                return 0
+            return int(rows[0][0].split("_")[0])
+    except (sqlite3.Error, OSError, ValueError):
         return 0
 
 
@@ -44,8 +42,9 @@ def get_expected_catalogue_schema_version() -> int:
         The latest schema version number
 
     """
-    project_root = Path(__file__).parent.parent.parent  # Up from src/litfoundry/
-    versions_dir = project_root / "migrations" / "catalog" / "versions"
+    from litfoundry.resources import runtime_resource_root
+
+    versions_dir = runtime_resource_root("migrations") / "catalog" / "versions"
 
     if not versions_dir.exists():
         return 0
@@ -164,7 +163,9 @@ def check_status(data_root: Path) -> dict[str, Any]:
         else:
             # Try to connect and verify schema is initialized
             try:
-                conn = sqlite3.connect(f"file:{catalogue_db}?mode=ro", uri=True, timeout=1)
+                conn = sqlite3.connect(
+                    catalogue_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1
+                )
                 cursor = conn.cursor()
 
                 # Check that required schema tables exist
@@ -182,8 +183,10 @@ def check_status(data_root: Path) -> dict[str, Any]:
                 else:
                     # Check system_settings table as well
                     cursor.execute(
-                        ("SELECT name FROM sqlite_master WHERE type='table' AND "
-                         "name='system_settings'")
+                        (
+                            "SELECT name FROM sqlite_master WHERE type='table' AND "
+                            "name='system_settings'"
+                        )
                     )
                     if not cursor.fetchone():
                         conn.close()
@@ -230,12 +233,14 @@ def check_status(data_root: Path) -> dict[str, Any]:
             checks["disk_space"] = {
                 "status": "failed",
                 "reason": f"Low disk space: {free_mb:.1f} MB free (minimum 100 MB required)",
+                "free_mb": f"{free_mb:.1f}",
             }
             all_healthy = False
         elif free_mb < 500:
             checks["disk_space"] = {
                 "status": "warning",
                 "reason": f"Low disk space: {free_mb:.1f} MB free",
+                "free_mb": f"{free_mb:.1f}",
             }
         else:
             checks["disk_space"] = {"status": "ok", "free_mb": f"{free_mb:.1f}"}
@@ -249,9 +254,12 @@ def check_status(data_root: Path) -> dict[str, Any]:
 
         catalogue_db = data_root / "catalog.sqlite"
         if catalogue_db.is_file():
-            engine = create_catalog_engine(catalogue_db)
-            queue = JobQueue(engine)
-            health = queue.get_queue_health()
+            engine = create_catalog_engine(catalogue_db, require_existing=True)
+            try:
+                queue = JobQueue(engine)
+                health = queue.get_queue_health()
+            finally:
+                engine.dispose()
 
             # Check if we have workers
             active_workers = [
@@ -274,51 +282,57 @@ def check_status(data_root: Path) -> dict[str, Any]:
     except Exception as e:
         checks["job_queue"] = {"status": "warning", "reason": f"Could not check job queue: {e}"}
 
-    # Check 7: Migration status
-    migrations: dict[str, str | int] = {}
+    # Check 7: Migration status (catalogue version and registered projects).
+    migrations: dict[str, Any] = {"last_run": None}
     if catalogue_schema_ok:
         try:
+            from litfoundry.project_migrations import get_latest_project_schema_version
+
             current_version = get_catalogue_schema_version(data_root / "catalog.sqlite")
             expected_version = get_expected_catalogue_schema_version()
-
-            if current_version < expected_version:
+            expected_project_version = get_latest_project_schema_version()
+            migrations.update(
+                catalogue_current=current_version, catalogue_expected=expected_version
+            )
+            if current_version != expected_version or expected_version <= 0:
                 checks["migrations"] = {
-                    "status": "warning",
+                    "status": "failed",
                     "reason": (
                         f"Catalogue schema v{current_version}, expected v{expected_version}. "
-                        "Run 'litfoundry migrate'"
+                        "Run 'litfoundry migrate' with a compatible installation"
                     ),
                 }
                 migrations["status"] = "pending"
-                migrations["catalogue_current"] = current_version
-                migrations["catalogue_expected"] = expected_version
+                all_healthy = False
             else:
                 checks["migrations"] = {"status": "ok"}
                 migrations["status"] = "current"
                 migrations["catalogue_version"] = current_version
 
-            # Check project schema versions
-            project_versions = get_project_schema_versions(data_root)
-            expected_project_version = 1  # Latest project schema version
-
-            at_current = 0
-            pending = 0
-            for project_id, version in sorted(project_versions.items()):
-                if version < expected_project_version:
-                    pending += 1
-                else:
-                    at_current += 1
-
-            if pending > 0:
-                migrations["projects_pending_migration"] = pending
-                migrations["projects_current"] = at_current
-            else:
-                migrations["projects_current"] = at_current
-        except Exception as e:
+            uri = (data_root / "catalog.sqlite").resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                versions = conn.execute(
+                    "SELECT project_schema_version FROM project_directory "
+                    "WHERE state_code NOT IN ('deleted', 'deleting', 'provisioning')"
+                ).fetchall()
+                counts = Counter(row[0] for row in versions)
+                migrations["project_versions"] = dict(sorted(counts.items()))
+                migrations["project_expected"] = expected_project_version
+                migrations["projects_current"] = counts[expected_project_version]
+                migrations["projects_pending_migration"] = (
+                    len(versions) - counts[expected_project_version]
+                )
+                row = conn.execute(
+                    "SELECT value FROM system_settings WHERE key = 'last_migration_run'"
+                ).fetchone()
+                if row and row[0]:
+                    migrations["last_run"] = json.loads(row[0])
+        except (sqlite3.Error, OSError, ValueError) as e:
             checks["migrations"] = {
-                "status": "warning",
+                "status": "failed",
                 "reason": f"Could not check migration status: {e}",
             }
+            all_healthy = False
 
     # Determine overall status
     if all_healthy:
@@ -330,6 +344,9 @@ def check_status(data_root: Path) -> dict[str, Any]:
         "status": status,
         "healthy": all_healthy,
         "version": __version__,
+        "python_version": platform.python_version(),
+        "framework": f"Flask {version('Flask')}",
+        "database": f"SQLite {sqlite3.sqlite_version}",
         "checks": checks,
         "migrations": migrations,
     }

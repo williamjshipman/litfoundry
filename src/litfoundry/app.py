@@ -121,11 +121,6 @@ def create_app(config: dict | None = None) -> Flask:
 
     setup_error_handlers(app)
 
-    # Setup security middleware (before blueprints)
-    from litfoundry.api.security import setup_security_middleware
-
-    setup_security_middleware(app)
-
     # Register blueprints
     from litfoundry.api import ad_directory, admin, auth, health, jobs, projects
     from litfoundry.api.frontend import setup_frontend_routes
@@ -167,5 +162,10 @@ def create_app(config: dict | None = None) -> Flask:
         host_allowlist=allowed_hosts or None,
         cors_origins=cors_origins or None,
     )
+
+    # Host and proxy validation must precede state-changing origin checks.
+    from litfoundry.api.security import setup_security_middleware
+
+    setup_security_middleware(app)
 
     return app

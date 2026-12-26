@@ -26,24 +26,9 @@ DEFAULT_CSP = (
 
 def get_configured_origin(app) -> str:
     """Get the configured LitFoundry origin."""
-    # Build from request or config
-    host = app.config.get("LITFOUNDRY_ALLOWED_HOSTS", "")
-    if isinstance(host, str):
-        hosts = [h.strip() for h in host.split(",") if h.strip()]
-        if hosts:
-            host = hosts[0]
-        else:
-            host = request.host if request else "localhost:5080"
-    else:
-        host = request.host if request else "localhost:5080"
-
-    # Determine scheme
-    if request and request.environ.get("HTTP_X_FORWARDED_PROTO"):
-        scheme = request.environ.get("HTTP_X_FORWARDED_PROTO")
-    else:
-        scheme = "https" if request and request.is_secure else "http"
-
-    return f"{scheme}://{host}"
+    # The host allowlist and trusted proxy middleware have validated the
+    # effective request URL. Never inspect raw X-Forwarded-* headers here.
+    return request.host_url.rstrip("/")
 
 
 def add_security_headers(response: Response, app) -> Response:
@@ -78,16 +63,9 @@ def add_cache_headers(response: Response, authenticated: bool = False) -> Respon
 
 def check_origin(app) -> Optional[tuple]:
     """Check Origin/Referer header for unsafe methods. Return error tuple if denied."""
-    # Only check unsafe methods
-    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
-        return None
-
-    # Exempt setup, auth, and admin endpoints from origin check (they handle CSRF via JWT)
-    if (
-        request.path.startswith("/api/v1/setup/")
-        or request.path.startswith("/api/v1/auth/")
-        or request.path.startswith("/api/v1/admin/")
-    ):
+    # Apply the check before handling any unsafe method, including
+    # unauthenticated setup and sign-in.
+    if request.method in ("GET", "HEAD", "OPTIONS", "TRACE"):
         return None
 
     # Get request origin

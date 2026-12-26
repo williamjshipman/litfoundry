@@ -80,9 +80,9 @@ def run_alembic_upgrade_project(project_path: Path, target_revision: str = "head
         conn.commit()
 
     # Run Alembic upgrade with the project connection
-    # project_root should be the repository root
-    project_root = Path(__file__).parent.parent.parent  # Up from src/litfoundry/
-    migrations_dir = project_root / "migrations" / "project"
+    from litfoundry.resources import runtime_resource_root
+
+    migrations_dir = runtime_resource_root("migrations") / "project"
 
     if not migrations_dir.exists():
         raise RuntimeError(f"Project migrations directory not found: {migrations_dir}")
@@ -158,8 +158,9 @@ def get_latest_project_schema_version() -> int:
         The latest schema version number
 
     """
-    project_root = Path(__file__).parent.parent.parent  # Up from src/litfoundry/
-    versions_dir = project_root / "migrations" / "project" / "versions"
+    from litfoundry.resources import runtime_resource_root
+
+    versions_dir = runtime_resource_root("migrations") / "project" / "versions"
 
     if not versions_dir.exists():
         return 0

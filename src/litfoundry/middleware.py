@@ -70,7 +70,7 @@ def setup_middleware(app, trusted_proxies=None, host_allowlist=None, cors_origin
             app,
             origins=cors_origins,
             supports_credentials=True,
-            allow_headers=["Content-Type", "Authorization"],
+            allow_headers=["Content-Type", "Authorization", "X-CSRF-TOKEN"],
             methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
         )
     else:

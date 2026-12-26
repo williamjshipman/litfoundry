@@ -185,6 +185,13 @@ def test_cli_project_failure_restores_and_other_projects_upgrade(
             conn.execute(text("SELECT id, project_schema_version FROM project_directory")).all()
         )
         assert versions[ids[0]] == 0 and versions[ids[1]] == 1
+    readiness = client.get("/api/v1/health/ready")
+    assert readiness.status_code == 200
+    migrations = readiness.json["migrations"]
+    assert migrations["project_versions"] == {"0": 1, "1": 1}
+    assert migrations["last_run"]["status"] == "project_failed"
+    assert migrations["last_run"]["failed_projects"] == [ids[0]]
+
     assert coordinator._get_barrier_state()["state"] == BarrierState.RELEASED
 
 

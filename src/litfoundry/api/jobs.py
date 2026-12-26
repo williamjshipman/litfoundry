@@ -6,7 +6,7 @@ from typing import cast
 from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.orm import Session
-from werkzeug.exceptions import Forbidden, NotFound
+from werkzeug.exceptions import NotFound
 
 from litfoundry.api.errors import ApiError, catalogue_unavailable_error
 from litfoundry.auth.authorization import AccessLevel, authorize
@@ -189,7 +189,7 @@ def get_queue_health():
     user_role = get_user_role(user_id)
 
     if user_role != "admin":
-        raise Forbidden({"error_code": "FORBIDDEN", "message": "Admin access required"})
+        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
 
     queue = get_job_queue()
     health = queue.get_queue_health()

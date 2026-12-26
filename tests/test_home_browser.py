@@ -280,6 +280,7 @@ def test_home_recent_job_progress_updates_without_reload(browser_page, browser_u
     response = page.request.post(
         browser_url + "/api/v1/auth/login",
         data={"username": "admin", "password": "AdminPass123"},
+        headers={"Origin": browser_url},
     )
     assert response.ok
     requests = []

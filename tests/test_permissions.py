@@ -1,6 +1,7 @@
 """OS-specific permission tests."""
 
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -241,3 +242,51 @@ class TestPermissionsGeneral:
                 ) as mock_platform:
                     apply_permissions(root, service_account="TEST_SERVICE")
                     mock_platform.assert_called_once_with(root, service_account="TEST_SERVICE")
+
+
+def test_icacls_removes_inherited_aces_before_explicit_grants(tmp_path):
+    """Fallback disables inheritance recursively before granting explicit access."""
+    with mock.patch("litfoundry.filesystem.subprocess.run") as run:
+        _apply_windows_permissions_icacls_fallback(tmp_path)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert commands[0] == ["icacls", str(tmp_path), "/inheritance:r", "/T"]
+    assert all("/grant" in command for command in commands[1:])
+    assert len(commands) == 4
+    assert all(call.kwargs["check"] is True for call in run.call_args_list)
+
+
+@pytest.mark.parametrize("failed_command", [0, 1, 2, 3])
+def test_icacls_failure_does_not_fall_back_to_chmod(tmp_path, failed_command):
+    """A failed mandatory ACL operation must prevent initialization."""
+    calls = [None] * failed_command + [subprocess.CalledProcessError(1, "icacls")]
+    with (
+        mock.patch("litfoundry.filesystem.subprocess.run", side_effect=calls) as run,
+        mock.patch("litfoundry.filesystem.os.chmod") as chmod,
+        pytest.raises(OSError, match="Failed to apply Windows permissions"),
+    ):
+        _apply_windows_permissions_icacls_fallback(tmp_path)
+    assert run.call_count == failed_command + 1
+    chmod.assert_not_called()
+
+
+def test_initialization_stops_before_secrets_on_icacls_failure(tmp_path):
+    """Initialization cannot write credentials into an unrestricted data root."""
+    from litfoundry.initialization import initialize_data_root
+
+    root = tmp_path / "catalogue"
+    with (
+        mock.patch("litfoundry.initialization.Config.validate_data_root"),
+        mock.patch(
+            "litfoundry.initialization.apply_permissions",
+            side_effect=_apply_windows_permissions_icacls_fallback,
+        ),
+        mock.patch(
+            "litfoundry.filesystem.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "icacls"),
+        ),
+        pytest.raises(OSError, match="Failed to apply Windows permissions"),
+    ):
+        initialize_data_root(root)
+    assert not (root / ".initialized").exists()
+    assert not (root / "catalog.sqlite").exists()
+    assert not list((root / "secret_material").iterdir())

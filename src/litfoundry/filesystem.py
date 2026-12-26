@@ -395,7 +395,7 @@ def _apply_windows_permissions_icacls_fallback(
     """Apply Windows permissions using icacls CLI tool.
 
     Fallback method when pywin32 is unavailable. Uses subprocess to call
-    icacls with /inheritance:e (replace all) and /T (recursive).
+    icacls with /inheritance:r (remove inherited ACEs) and /T (recursive).
 
     Args:
         root: Path to protect
@@ -404,11 +404,11 @@ def _apply_windows_permissions_icacls_fallback(
     """
     try:
         # Build icacls command
-        # First, clear existing ACLs: icacls "path" /inheritance:e /T
+        # First, disable inheritance and remove inherited ACEs.
         # Then, grant permissions to required accounts
 
         # Clear and set permissions recursively
-        cmd_clear = ["icacls", str(root), "/inheritance:e", "/T"]
+        cmd_clear = ["icacls", str(root), "/inheritance:r", "/T"]
         subprocess.run(cmd_clear, check=True, capture_output=True)
         logger.debug(f"Cleared inheritance for {root}")
 
@@ -451,13 +451,9 @@ def _apply_windows_permissions_icacls_fallback(
 
     except (subprocess.CalledProcessError, OSError) as e:
         logger.error(f"icacls fallback failed: {e}")
-        # Last resort: try chmod (unlikely to work on Windows but try anyway)
-        try:
-            os.chmod(root, 0o700)
-            logger.info(f"Applied chmod 0o700 to {root}")
-        except OSError as chmod_error:
-            logger.error(f"Final fallback (chmod) also failed: {chmod_error}")
-            raise
+        # chmod cannot establish a restrictive DACL on Windows.
+        # Never report successful initialization after an ACL command fails.
+        raise OSError(f"Failed to apply Windows permissions to {root}") from e
 
 
 def _apply_posix_permissions(root: Path) -> None:

@@ -21,11 +21,12 @@ class SchemaMismatchError(ServiceUnavailable):
     def __init__(self, message: str):
         """Initialize a schema version mismatch error."""
         super().__init__(
+            description=message,
             response=Response(
                 json.dumps({"detail": "SCHEMA_VERSION_MISMATCH", "error": message}),
                 status=503,
                 mimetype="application/json",
-            )
+            ),
         )
 
 
@@ -53,13 +54,22 @@ def check_catalogue_schema_on_startup(data_root: Path) -> None:
         SchemaMismatchError: If catalogue schema is out of sync
 
     """
-    current = get_catalogue_schema_version(data_root / "catalog.sqlite")
+    catalogue = data_root / "catalog.sqlite"
+    if not catalogue.is_file():
+        raise SchemaMismatchError("Catalogue missing. Run 'litfoundry init' first.")
+    current = get_catalogue_schema_version(catalogue)
     expected = get_expected_catalogue_schema_version()
 
+    if expected <= 0:
+        raise SchemaMismatchError("Catalogue migrations missing. Reinstall LitFoundry.")
     if current != expected:
+        correction = (
+            "Run 'litfoundry migrate' to upgrade."
+            if current < expected
+            else "Install a compatible newer version before running 'litfoundry migrate'."
+        )
         raise SchemaMismatchError(
-            f"Catalogue schema v{current} does not match expected v{expected}. "
-            f"Run 'litfoundry migrate' to upgrade."
+            f"Catalogue schema v{current} does not match expected v{expected}. {correction}"
         )
 
 

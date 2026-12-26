@@ -156,6 +156,7 @@ def test_referer_origin_fallback(client):
         return {"ok": True}
 
     # POST with Referer but no Origin (older browsers)
+    client.environ_base.pop("HTTP_ORIGIN", None)
     response = client.post(
         "/test-referer",
         headers={"Referer": "https://evil.example/attack"},
@@ -173,6 +174,7 @@ def test_missing_origin_unsafe_method_rejected(client):
         return {"ok": True}
 
     # POST with neither Origin nor Referer
+    client.environ_base.pop("HTTP_ORIGIN", None)
     response = client.post("/test-no-origin")
 
     # Should be rejected

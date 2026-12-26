@@ -4,6 +4,19 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from flask.testing import FlaskClient
+
+
+class BrowserTestClient(FlaskClient):
+    """Use a same-origin browser's headers for ordinary API calls.
+
+    Raw Flask clients remain available for absent-Origin/Referer tests.
+    """
+
+    def __init__(self, *args, **kwargs):
+        """Initialize the test browser with its default localhost origin."""
+        super().__init__(*args, **kwargs)
+        self.environ_base["HTTP_ORIGIN"] = "http://localhost"
 
 
 @pytest.fixture
@@ -21,6 +34,7 @@ def app():
             "SECRET_KEY": "test-secret-key-for-testing-only",
         }
         app = create_app(config)
+        app.test_client_class = BrowserTestClient
         factory = app.config["DB_SESSION_FACTORY"]
         try:
             yield app
@@ -77,7 +91,9 @@ def admin_user_local(app, client, db_session):
 
     # Login to get JWT token - the Flask test client will preserve cookies across requests
     response = client.post(
-        "/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123"}
+        "/api/v1/auth/login",
+        json={"username": "admin", "password": "AdminPass123"},
+        headers={"Origin": "http://localhost"},
     )
 
     # Verify login was successful (200 OK)
@@ -115,7 +131,9 @@ def login_test_admin(app, client):
             )
         )
     response = client.post(
-        "/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123"}
+        "/api/v1/auth/login",
+        json={"username": "admin", "password": "AdminPass123"},
+        headers={"Origin": "http://localhost"},
     )
     assert response.status_code == 200, response.get_json()
     return client

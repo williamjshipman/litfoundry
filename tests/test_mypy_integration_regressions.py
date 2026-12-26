@@ -179,6 +179,9 @@ def test_waitress_configuration_defers_proxy_trust_to_application(
     """Pass valid Waitress options without trusting all proxy addresses."""
     monkeypatch.delenv("FLASK_DEBUG", raising=False)
     monkeypatch.delenv("FLASK_ENV", raising=False)
+    from litfoundry.initialization import initialize_data_root
+
+    initialize_data_root(tmp_path)
     config = SimpleNamespace(to_dict=lambda: {"LITFOUNDRY_TRUSTED_PROXIES": proxy_list})
     with (
         patch("litfoundry.server.Config.validate_data_root"),

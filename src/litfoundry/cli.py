@@ -374,6 +374,7 @@ def reconcile(data_root: str | None) -> None:
 )
 def migrate(data_root: str | None, offline: bool) -> None:
     """Back up and migrate the catalogue and registered project databases."""
+    import json
     from contextlib import ExitStack
     from datetime import datetime, timezone
     from uuid import uuid4
@@ -432,6 +433,27 @@ def migrate(data_root: str | None, offline: bool) -> None:
             coordinator = WriteCoordinator(engine)
             maintenance_token = None
             barrier_token = None
+
+            def record_result(outcome: str, failed_projects: list[str]) -> None:
+                # Store only outcome metadata, not exception details or secrets.
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("""
+                        INSERT INTO system_settings (key, value, last_updated)
+                        VALUES ('last_migration_run', :value, CURRENT_TIMESTAMP)
+                        ON CONFLICT(key) DO UPDATE SET
+                        value=excluded.value, last_updated=excluded.last_updated
+                        """),
+                        {
+                            "value": json.dumps(
+                                {
+                                    "status": outcome,
+                                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                                    "failed_projects": failed_projects,
+                                }
+                            )
+                        },
+                    )
 
             def acquire_barrier():
                 nonlocal maintenance_token, barrier_token
@@ -519,6 +541,7 @@ def migrate(data_root: str | None, offline: bool) -> None:
                     if int(revision.split("_")[0]) != expected:
                         raise RuntimeError("Catalogue schema did not reach the expected version")
             except Exception:
+                record_result("catalogue_failed", [])
                 click.echo(
                     "Catalogue migration failed; transaction rolled back, backup retained",
                     err=True,
@@ -541,7 +564,7 @@ def migrate(data_root: str | None, offline: bool) -> None:
                 ).fetchall()
 
             latest = get_latest_project_schema_version()
-            all_success = True
+            failed_projects: list[str] = []
             click.echo(f"Migrating projects ({len(projects)})...")
             for project_id, relative_path, recorded_version in projects:
                 check_barrier()
@@ -578,7 +601,7 @@ def migrate(data_root: str | None, offline: bool) -> None:
                         )
                     click.echo(f"  {project_id}: v{current} -> v{latest}")
                 except Exception as exc:
-                    all_success = False
+                    failed_projects.append(project_id)
                     check_barrier()
                     if backup_path is not None and project_db is not None:
                         restore_database(backup_path, project_db)
@@ -596,7 +619,8 @@ def migrate(data_root: str | None, offline: bool) -> None:
                         # Older versions remain unavailable via the schema gate,
                         # preserving their previous ready/archived state for retry.
                     click.echo(f"  {project_id}: failed ({exc})", err=True)
-            if not all_success:
+            record_result("project_failed" if failed_projects else "success", failed_projects)
+            if failed_projects:
                 raise RuntimeError("Migration completed with errors")
         click.echo("Migration completed successfully")
     except Exception as exc:
@@ -630,6 +654,9 @@ def status(data_root: str | None) -> None:
         status_str = result["status"].upper()
         click.echo(f"LitFoundry Status: {status_str}", err=False)
         click.echo(f"Version: {result['version']}", err=False)
+        click.echo(f"Python: {result['python_version']}")
+        click.echo(f"Framework: {result['framework']}")
+        click.echo(f"Database: {result['database']}")
         click.echo("", err=False)
 
         # Print individual checks
@@ -650,6 +677,10 @@ def status(data_root: str | None) -> None:
                 line += f" ({free_mb} MB)"
 
             click.echo(line, err=False)
+
+        click.echo("Migration status:")
+        for name, value in result["migrations"].items():
+            click.echo(f"  {name}: {value}")
 
         # Exit non-zero if not healthy
         if not result["healthy"]:
@@ -675,13 +706,15 @@ def worker(data_root: str | None) -> None:
     from litfoundry.catalog import create_catalog_engine
     from litfoundry.jobs.handlers import create_test_job_handler
     from litfoundry.jobs.worker import Worker
+    from litfoundry.schema_gates import check_catalogue_schema_on_startup
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
 
     try:
-        # Create catalog engine
+        # Refuse incompatible or missing catalogue before creating a worker.
+        check_catalogue_schema_on_startup(root)
         catalog_path = root / "catalog.sqlite"
-        engine = create_catalog_engine(catalog_path)
+        engine = create_catalog_engine(catalog_path, require_existing=True)
 
         # Create worker
         worker_instance = Worker(engine, root)

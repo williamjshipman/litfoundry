@@ -189,6 +189,7 @@ class TestUserThrottlingPerIdentifier:
 
         proxied = create_app({**app.config, "LITFOUNDRY_TRUSTED_PROXIES": "127.0.0.1"})
         client = proxied.test_client()
+        client.environ_base["HTTP_ORIGIN"] = "http://localhost"
         for attempt in range(10):
             response = client.post(
                 "/api/v1/auth/login",
