@@ -1,0 +1,1259 @@
+openapi: 3.1.0
+info:
+  title: LitFoundry API
+  version: "1.0"
+  description: |
+    LitFoundry REST API v1.0
+    
+    # Common Response Envelope
+    
+    All API responses are JSON. Error responses include a `code`, `message`, and `request_id`.
+    
+    # Error Codes
+    
+    The API uses standardized error codes mapped to HTTP status:
+    
+    - `VALIDATION_ERROR` (400): Request body or parameters are invalid
+    - `UNAUTHENTICATED` (401): Missing or invalid authentication
+    - `FORBIDDEN` (403): Authenticated user lacks permission
+    - `AUTH_PROVIDER_DISABLED` (403): Requested authentication provider is disabled
+    - `NOT_FOUND` (404): Resource does not exist
+    - `CONFLICT` (409): Resource has been modified (optimistic concurrency)
+    - `DUPLICATE_SID` (409): Directory identity SID is already bound
+    - `RECORD_LOCKED` (409): Record is locked by another operation
+    - `PROJECT_BUSY` (409): Project is busy with another operation
+    - `QUOTA_EXCEEDED` (409): Operation would exceed a quota
+    - `AUTH_THROTTLED` (429): Too many authentication attempts; retry after the indicated delay
+    - `PAYLOAD_TOO_LARGE` (413): Request body exceeds size limit
+    - `INTERNAL_ERROR` (500): Unexpected server error
+    - `MAINTENANCE_IN_PROGRESS` (503): Server is in maintenance mode
+    - `METHOD_NOT_ALLOWED` (405): Method not allowed
+    - `NOT_ACCEPTABLE` (406): Not acceptable
+    - `REQUEST_TIMEOUT` (408): Request timeout
+    - `GONE` (410): Gone
+    - `LENGTH_REQUIRED` (411): Length required
+    - `PRECONDITION_FAILED` (412): Precondition failed
+    - `URI_TOO_LONG` (414): Uri too long
+    - `UNSUPPORTED_MEDIA_TYPE` (415): Unsupported media type
+    - `REQUESTED_RANGE_NOT_SATISFIABLE` (416): Requested range not satisfiable
+    - `EXPECTATION_FAILED` (417): Expectation failed
+    - `IM_A_TEAPOT` (418): Im a teapot
+    - `MISDIRECTED_REQUEST` (421): Misdirected request
+    - `UNPROCESSABLE_ENTITY` (422): Unprocessable entity
+    - `LOCKED` (423): Locked
+    - `FAILED_DEPENDENCY` (424): Failed dependency
+    - `PRECONDITION_REQUIRED` (428): Precondition required
+    - `RATE_LIMITED` (429): Rate limited
+    - `REQUEST_HEADER_FIELDS_TOO_LARGE` (431): Request header fields too large
+    - `UNAVAILABLE_FOR_LEGAL_REASONS` (451): Unavailable for legal reasons
+    - `NOT_IMPLEMENTED` (501): Not implemented
+    - `BAD_GATEWAY` (502): Bad gateway
+    - `GATEWAY_TIMEOUT` (504): Gateway timeout
+    - `HTTP_VERSION_NOT_SUPPORTED` (505): Http version not supported
+
+    Other HTTP errors use the stable code `HTTP_<status>` (e.g. `HTTP_507`) with the same status. Protocol headers such as Allow, WWW-Authenticate, and Retry-After remain intact.
+    
+    # Pagination
+    
+    Collection endpoints support cursor-based pagination:
+    - `?limit=<n>`: Max items per page (default 50, max 500)
+    - `?cursor=<cursor>`: Opaque cursor for next page
+    
+    # Concurrency Control
+    
+    Editable resources expose a revision via `ETag: W/"<revision>"`.
+    Updates require `If-Match: W/"<revision>"`. Stale revisions return 409 CONFLICT.
+
+servers:
+  - url: /api/v1
+    description: LitFoundry v1 API
+
+paths:
+  /health/live:
+    get:
+      summary: Check process liveness
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - alive
+  /health/ready:
+    get:
+      summary: Check readiness (administrator only)
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                - checks
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - ready
+                  checks:
+                    type: object
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: An administrator's diagnostic checks failed
+      security:
+      - cookieAuth: []
+  /admin/auth-settings:
+    get:
+      summary: Get authentication settings
+      responses:
+        '200':
+          description: Authentication settings
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+    put:
+      summary: Update authentication settings
+      responses:
+        '200':
+          description: Updated settings
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/users:
+    get:
+      summary: List user accounts
+      responses:
+        '200':
+          description: User accounts
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+    post:
+      summary: Create a user account
+      responses:
+        '201':
+          description: Created account
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/users/{user_id}:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+    patch:
+      summary: Update a user account
+      responses:
+        '200':
+          description: Updated account
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/users/{user_id}/reset-password:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      summary: Reset a local user's temporary password
+      responses:
+        '200':
+          description: Updated account
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/users/{user_id}/revoke-sessions:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      summary: Revoke a user's sessions
+      responses:
+        '200':
+          description: Updated account
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/audit-events:
+    get:
+      summary: List audit events
+      responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '200':
+          description: Audit events
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /admin/logs:
+    get:
+      summary: Retrieve recent logs
+      responses:
+        '200':
+          description: Log entries
+  /admin/ad-directory:
+    get:
+      summary: Get directory configuration
+      responses:
+        '200':
+          description: Directory configuration
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+    put:
+      summary: Update directory configuration
+      description: >-
+        Saving a full configuration stores a new disabled directory revision.
+        A separate PUT with only enabled true or false changes enablement;
+        enabling requires a successful connection test of the current revision.
+      responses:
+        '200':
+          description: Updated directory configuration
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+    delete:
+      summary: Remove directory configuration
+      responses:
+        '200':
+          description: Directory configuration removed
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/ad-directory/test:
+    post:
+      summary: Test directory connectivity
+      responses:
+        '200':
+          description: Connection test result
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /admin/ad-directory/resolve-user:
+    post:
+      summary: Resolve a directory user
+      responses:
+        '200':
+          description: Directory user
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /auth/login:
+    post:
+      summary: Authenticate with an identity provider
+      responses:
+        '200':
+          description: Authenticated user and JWT cookies
+        '429':
+          description: Authentication throttled
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+  /auth/password:
+    put:
+      summary: Change the current local password
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: {type: string}
+                new_password: {type: string}
+      responses:
+        '200':
+          description: Password changed and replacement access and refresh cookies issued
+        '400':
+          description: Invalid password change request
+        '401':
+          description: Authentication required
+        '403':
+          description: Access, CSRF, current-password or account-type check failed
+  /auth/logout:
+    post:
+      summary: End the current session and clear authentication cookies
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Session ended and cookies cleared
+        '401':
+          description: Authentication required
+        '403':
+          description: CSRF verification failed
+  /auth/refresh:
+    post:
+      summary: Rotate the browser session
+      description: >
+        Requires the HttpOnly refresh cookie scoped to this endpoint and the matching
+        refresh CSRF header. Rotates both cookies; replay revokes the refresh-token family.
+      security:
+      - refreshCookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: New access and refresh cookies set (no tokens in response body)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success: {type: boolean}
+        '401':
+          description: Invalid, expired, revoked, replayed or stale session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: CSRF verification failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Catalogue unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/methods:
+    get:
+      summary: List available authentication methods
+      responses:
+        '200':
+          description: Authentication methods
+  /auth/me:
+    get:
+      summary: Get the current user
+      responses:
+        '200':
+          description: Current user
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /setup/status:
+    get:
+      summary: Get bootstrap setup status
+      responses:
+        '200':
+          description: Setup status
+  /setup/admin:
+    post:
+      summary: Bootstrap the sole administrator
+      responses:
+        '200':
+          description: Administrator created
+  /projects:
+    get:
+      summary: List accessible projects
+      description: Lists discoverable projects using an opaque, caller- and filter-bound cursor.
+      parameters:
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 500, default: 50}
+      - name: cursor
+        in: query
+        schema: {type: string}
+      - name: ownership
+        in: query
+        schema: {type: string, enum: [all, owned, shared, other], default: all}
+      - name: state
+        in: query
+        schema:
+          type: string
+          enum: [all, active, ready, archived, provisioning, deleting, quarantined, error]
+          default: all
+      - name: q
+        in: query
+        schema: {type: string}
+        description: Case-insensitive title-text filter
+      responses:
+        '200':
+          description: A bounded page of discoverable projects
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor, pagination]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSummary'
+                  next_cursor: {type: [string, 'null']}
+                  pagination:
+                    type: object
+                    required: [offset, limit, total, next_cursor]
+                    properties:
+                      offset: {type: integer}
+                      limit: {type: integer}
+                      total: {type: integer}
+                      next_cursor: {type: [string, 'null']}
+        '400':
+          description: Invalid cursor or filter
+        '401':
+          description: Authentication required
+        '503':
+          description: Catalogue unavailable
+      security:
+      - cookieAuth: []
+    post:
+      summary: Create a private project owned by the caller
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: {type: string, minLength: 1, maxLength: 512}
+                description: {type: [string, 'null']}
+                objectives: {type: [string, 'null']}
+                research_questions: {type: [string, 'null']}
+      responses:
+        '201':
+          description: Project successfully provisioned in ready state
+          headers:
+            ETag:
+              schema: {type: string}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOverview'
+        '400':
+          description: Invalid project metadata
+        '401':
+          description: Authentication required
+        '403':
+          description: Invalid CSRF token or password change required
+        '500':
+          description: Project provisioning failed, with staging cleanup
+        '503':
+          description: Catalogue unavailable
+      security:
+      - cookieAuth: []
+  /projects/{project_id}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Get project metadata
+      responses:
+        '200':
+          description: Project metadata
+          headers:
+            ETag:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOverview'
+        '409':
+          description: Project unavailable
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+    delete:
+      summary: Confirm project deletion and move the folder to trash
+      description: >
+        Owner or administrator only. Revokes discovery, cancels jobs and waits a
+        bounded interval for active jobs/writers. PROJECT_BUSY leaves the deletion
+        pending; retry the confirmed request once operations have drained.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      - name: confirm
+        in: query
+        schema: {type: boolean}
+        description: Must be true unless the JSON body confirms deletion
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confirm: {type: boolean}
+      responses:
+        '200':
+          description: Project folder moved to trash; catalogue tombstone retained
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state_code, deleted]
+                properties:
+                  id: {type: string, format: uuid}
+                  state_code: {type: string, enum: [deleting]}
+                  deleted: {type: boolean}
+        '400':
+          description: Explicit confirmation required
+        '401':
+          description: Authentication required
+        '403':
+          description: CSRF verification failed or visible project without owner rights
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable or busy; retry when operations have drained
+  /projects/{project_id}/archive:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Archive a ready project
+      description: Owner or administrator only; projects with active jobs or writers must drain first.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Archived project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSummary'
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project busy or unavailable
+  /projects/{project_id}/unarchive:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Restore an archived project to ready state
+      description: Owner or administrator only.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Ready project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSummary'
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+  /admin/projects/{project_id}/quarantine:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Quarantine a damaged project
+      description: Administrator only.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/{project_id}/release:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Release a quarantined project
+      description: Administrator only; restores ready state after repair.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /projects/{project_id}/transfer-ownership:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Transfer project ownership
+      description: Owner or administrator only; destination must be active.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id]
+              properties:
+                owner_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/{project_id}/transfer-to:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Administrator transfer of project ownership
+      description: Administrator-only alias for transfer-ownership.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id]
+              properties:
+                owner_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/users/{user_id}/transfer-projects:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Transfer all projects of a user
+      description: Administrator only; destination must be active.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_user_id]
+              properties:
+                to_user_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/transfer-all:
+    post:
+      summary: Transfer all projects of a user
+      description: Administrator-only compatibility route.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from_user_id, to_user_id]
+              properties:
+                from_user_id: {type: string, format: uuid}
+                to_user_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /projects/{project_id}/sharing:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Get project access rules
+      responses:
+        '200':
+          description: Sharing settings
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+    put:
+      summary: Update project access rules
+      responses:
+        '200':
+          description: Updated sharing settings
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /projects/{project_id}/audit-events:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Get project audit events
+      description: Merge the catalogue and project audit streams, newest first.
+      parameters:
+      - in: query
+        name: actor_user_id
+        schema:
+          type: string
+      - in: query
+        name: action
+        schema:
+          type: string
+      - in: query
+        name: start_time
+        description: Inclusive ISO timestamp; timezone-free timestamps interpreted as UTC
+        schema:
+          type: string
+          format: date-time
+      - in: query
+        name: end_time
+        description: Inclusive ISO timestamp; timezone-free timestamps interpreted as UTC
+        schema:
+          type: string
+          format: date-time
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 50
+      - in: query
+        name: offset
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '200':
+          description: Audit events
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /users/lookup:
+    get:
+      summary: Look up users for sharing
+      parameters:
+      - in: query
+        name: q
+        required: true
+        schema:
+          type: string
+          minLength: 2
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '200':
+          description: Matching users
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /jobs:
+    get:
+      summary: List recent accessible jobs
+      responses:
+        '200':
+          description: Jobs
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /jobs/{job_id}:
+    parameters:
+    - name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Get job status
+      responses:
+        '200':
+          description: Job status
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+  /jobs/{job_id}/cancel:
+    parameters:
+    - name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      summary: Request idempotent job cancellation
+      responses:
+        '202':
+          description: Job cancellation status
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+      parameters:
+      - in: header
+        name: X-CSRF-TOKEN
+        required: true
+        schema:
+          type: string
+  /jobs/queue/health:
+    get:
+      summary: Get job queue health (administrator only)
+      responses:
+        '200':
+          description: Job queue health
+        '403':
+          description: Access refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - cookieAuth: []
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: access_token_cookie
+    refreshCookieAuth:
+      type: apiKey
+      in: cookie
+      name: refresh_token_cookie
+  schemas:
+    ProjectSummary:
+      type: object
+      required: [id, title, owner_user_id, owner_name, is_owned, is_shared, public_access, state_code, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: [string, 'null']}
+        owner_user_id: {type: string, format: uuid}
+        owner_name: {type: string}
+        is_owned: {type: boolean}
+        is_shared:
+          type: boolean
+          description: Explicit viewer or editor grant to the caller, not ownership or public access.
+        public_access: {type: string, enum: [none, viewer, editor]}
+        state_code:
+          type: string
+          enum: [ready, archived, provisioning, deleting, quarantined, error]
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ProjectOverview:
+      allOf:
+      - $ref: '#/components/schemas/ProjectSummary'
+      - type: object
+        required: [revision, description, objectives, research_questions]
+        properties:
+          revision: {type: integer, minimum: 1}
+          description: {type: [string, 'null']}
+          objectives: {type: [string, 'null']}
+          research_questions: {type: [string, 'null']}
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code
+        message:
+          type: string
+          description: Human-readable error message
+        request_id:
+          type: string
+          format: uuid
+          description: Request ID for tracing
+        details:
+          type: object
+          description: Optional error details
+      required:
+        - code
+        - message
+        - request_id
+
+    UUID:
+      type: string
+      format: uuid
+      description: RFC 4122 UUID
+
+    Timestamp:
+      type: string
+      format: date-time
+      description: ISO-8601 UTC timestamp with Z suffix
+      example: "2024-01-15T10:30:45Z"
+
+    PaginationParams:
+      type: object
+      properties:
+        limit:
+          type: integer
+          description: Items per page (default 50, max 500)
+          minimum: 1
+          maximum: 500
+          default: 50
+        cursor:
+          type: string
+          description: Opaque cursor for next page
