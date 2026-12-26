@@ -233,6 +233,8 @@ class Supervisor:
         try:
             # Main loop: manage child processes
             while self._running:
+                # Inherit stdout/stderr: undrained child pipes would eventually
+                # fill and stall otherwise healthy server/worker processes.
                 # Ensure server is running
                 if (
                     "server" not in self._child_processes
@@ -253,8 +255,8 @@ class Supervisor:
                                 "--mode",
                                 self.mode,
                             ],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
+                            stdout=None,
+                            stderr=None,
                             text=True,
                             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
                         )
@@ -286,8 +288,8 @@ class Supervisor:
                                     "--data-root",
                                     str(self.data_root),
                                 ],
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
+                                stdout=None,
+                                stderr=None,
                                 text=True,
                                 preexec_fn=os.setsid if hasattr(os, "setsid") else None,
                             )

@@ -237,6 +237,12 @@ paths:
     get:
       summary: List audit events
       responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Audit events
         '403':
@@ -269,6 +275,10 @@ paths:
       - cookieAuth: []
     put:
       summary: Update directory configuration
+      description: >-
+        Saving a full configuration stores a new disabled directory revision.
+        A separate PUT with only enabled true or false changes enablement;
+        enabling requires a successful connection test of the current revision.
       responses:
         '200':
           description: Updated directory configuration
@@ -976,7 +986,48 @@ paths:
         type: string
     get:
       summary: Get project audit events
+      description: Merge the catalogue and project audit streams, newest first.
+      parameters:
+      - in: query
+        name: actor_user_id
+        schema:
+          type: string
+      - in: query
+        name: action
+        schema:
+          type: string
+      - in: query
+        name: start_time
+        description: Inclusive ISO timestamp; timezone-free timestamps interpreted as UTC
+        schema:
+          type: string
+          format: date-time
+      - in: query
+        name: end_time
+        description: Inclusive ISO timestamp; timezone-free timestamps interpreted as UTC
+        schema:
+          type: string
+          format: date-time
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 50
+      - in: query
+        name: offset
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
       responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Audit events
         '403':
@@ -990,7 +1041,27 @@ paths:
   /users/lookup:
     get:
       summary: Look up users for sharing
+      parameters:
+      - in: query
+        name: q
+        required: true
+        schema:
+          type: string
+          minLength: 2
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
       responses:
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Matching users
         '403':

@@ -70,6 +70,7 @@ def start_server(root: Path, port: int = 5080, mode: str = "server") -> None:
         # Override with runtime arguments (data root and mode are always explicit)
         app_config["LITFOUNDRY_DATA_ROOT"] = str(root)
         app_config["LITFOUNDRY_RUN_MODE"] = mode
+        app_config["LITFOUNDRY_BIND_ADDRESS"] = bind_address
         app_config["LITFOUNDRY_PORT"] = port
 
         # Create Flask app with full configuration

@@ -5,6 +5,7 @@ import ssl
 from typing import Any, Dict, List, Optional
 
 from ldap3 import (
+    BASE,
     FIRST,
     NONE,
     SUBTREE,
@@ -142,6 +143,8 @@ class DirectoryClient:
         service_account_password: str,
         search_filter: str,
         attributes: Optional[List[str]] = None,
+        *,
+        base_only: bool = False,
     ) -> Dict[str, Any]:
         """Connect as service account, execute search, and return result.
 
@@ -151,6 +154,7 @@ class DirectoryClient:
             service_account_password: Service account password
             search_filter: LDAP filter (should already have chars escaped)
             attributes: List of attributes to retrieve (defaults to allowlist)
+            base_only: Search only the base DN (for the connectivity test)
 
         Returns:
             Dict with keys:
@@ -192,7 +196,7 @@ class DirectoryClient:
             found = conn.search(
                 search_base=self.base_dn,
                 search_filter=search_filter,
-                search_scope=SUBTREE,
+                search_scope=BASE if base_only else SUBTREE,
                 attributes=attributes,
             )
             if not found:

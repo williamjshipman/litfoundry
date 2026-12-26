@@ -13,6 +13,7 @@ from pathlib import Path
 from flask import abort, jsonify, make_response, render_template_string, request
 
 from litfoundry.constants import ProductConstants
+from litfoundry.filesystem import validate_contained_path
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,25 @@ def setup_frontend_routes(app):
     """
     frontend_root = _get_frontend_root()
 
+    def asset_path(family: str, filename: str) -> Path:
+        """Resolve a URL path only inside its designated static asset directory."""
+        # URLs use forward slashes on every platform. Reject ambiguous Windows
+        # separators, drive/stream names, and components Windows can normalize
+        # differently (e.g. trailing dots or spaces).
+        components = filename.split("/")
+        if any(character in filename for character in ("\\", ":", "\x00")) or any(
+            part in ("", ".", "..") or part.endswith((" ", ".")) for part in components
+        ):
+            abort(404)
+        try:
+            base = validate_contained_path(frontend_root, Path(family))
+            path = validate_contained_path(base, Path(*components))
+            if not path.is_file():
+                abort(404)
+        except (ValueError, OSError):
+            abort(404)
+        return path
+
     def render_shell(index_path: Path) -> str:
         """Populate escaped, public product metadata in the external-script-only shell."""
         return render_template_string(
@@ -87,9 +107,7 @@ def setup_frontend_routes(app):
 
         Vendor files are versioned globally, so they can be cached indefinitely.
         """
-        vendor_path = frontend_root / "vendor" / filename
-        if not vendor_path.exists() or not vendor_path.is_file():
-            return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
+        vendor_path = asset_path("vendor", filename)
 
         try:
             content = vendor_path.read_bytes()
@@ -110,9 +128,7 @@ def setup_frontend_routes(app):
 
         CSS is compiled from source and versioned, so it can be cached for a long time.
         """
-        css_path = frontend_root / "css" / filename
-        if not css_path.exists() or not css_path.is_file():
-            return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
+        css_path = asset_path("css", filename)
 
         try:
             content = css_path.read_text(encoding="utf-8")
@@ -132,9 +148,7 @@ def setup_frontend_routes(app):
 
         JS files change with the application, so use short cache times.
         """
-        js_path = frontend_root / "js" / filename
-        if not js_path.exists() or not js_path.is_file():
-            return jsonify({"code": "NOT_FOUND", "message": "Resource not found"}), 404
+        js_path = asset_path("js", filename)
 
         try:
             content = js_path.read_text(encoding="utf-8")
@@ -197,6 +211,10 @@ def setup_frontend_routes(app):
 
         # Let /api/* routes through (they're handled by blueprints)
         if path == "api" or path.startswith("api/"):
+            abort(404)
+
+        # Missing/malformed static asset URLs are not client-side GUI paths.
+        if path.startswith("frontend/"):
             abort(404)
 
         # Serve the SPA shell if:

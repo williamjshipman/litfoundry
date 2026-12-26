@@ -6,7 +6,6 @@ Provides AES-256-GCM encryption with key ID-based key rotation support.
 
 import secrets
 from pathlib import Path
-from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -150,27 +149,26 @@ class SecretManager:
         return new_key
 
 
-# Global secret manager instance (lazy-initialized)
-_global_secret_manager: Optional[SecretManager] = None
+def _get_secret_manager(data_root: Path | str | None = None) -> SecretManager:
+    """Resolve the initialized catalogue's key, never a shared home-directory key."""
+    from flask import current_app, has_app_context
+
+    if data_root is None and has_app_context():
+        data_root = current_app.config.get("DATA_ROOT") or current_app.config.get(
+            "LITFOUNDRY_DATA_ROOT"
+        )
+    if data_root is None:
+        raise ValueError("Data root must be configured for secret storage")
+    # Key generation belongs to initialization, not ordinary reads or writes.
+    return SecretManager(Path(data_root) / "secret_material")
 
 
-def _get_secret_manager() -> SecretManager:
-    """Get or initialize the global SecretManager."""
-    global _global_secret_manager
-    if _global_secret_manager is None:
-        from pathlib import Path
-
-        secret_material_dir = Path.home() / ".litfoundry" / "secret_material"
-        _global_secret_manager = SecretManager(secret_material_dir)
-        _global_secret_manager.ensure_keys_exist()
-    return _global_secret_manager
-
-
-def encrypt_secret(plaintext: str) -> str:
+def encrypt_secret(plaintext: str, *, data_root: Path | str | None = None) -> str:
     """Encrypt a secret string and return base64-encoded result.
 
     Args:
         plaintext: Secret string to encrypt
+        data_root: Explicit catalogue data root outside an application context
 
     Returns:
         Base64-encoded encrypted bytes
@@ -178,16 +176,17 @@ def encrypt_secret(plaintext: str) -> str:
     """
     import base64
 
-    manager = _get_secret_manager()
+    manager = _get_secret_manager(data_root)
     encrypted_bytes = manager.encrypt(plaintext.encode("utf-8"))
     return base64.b64encode(encrypted_bytes).decode("utf-8")
 
 
-def decrypt_secret(encrypted_str: str) -> str:
+def decrypt_secret(encrypted_str: str, *, data_root: Path | str | None = None) -> str:
     """Decrypt a base64-encoded secret string.
 
     Args:
         encrypted_str: Base64-encoded encrypted bytes
+        data_root: Explicit catalogue data root outside an application context
 
     Returns:
         Decrypted plaintext string
@@ -195,7 +194,7 @@ def decrypt_secret(encrypted_str: str) -> str:
     """
     import base64
 
-    manager = _get_secret_manager()
+    manager = _get_secret_manager(data_root)
     encrypted_bytes = base64.b64decode(encrypted_str.encode("utf-8"))
     plaintext_bytes = manager.decrypt(encrypted_bytes)
     return plaintext_bytes.decode("utf-8")

@@ -25,6 +25,7 @@ def directory_config():
     config.domain_controllers_json = '["dc1.example.com:636"]'
     config.base_dn = "dc=example,dc=com"
     config.tls_mode = "ldaps"
+    config.ca_bundle_pem_encrypted = None
     config.connection_timeout_seconds = 5
     config.read_timeout_seconds = 10
     config.service_account_username = "CN=svc_account,CN=Users,DC=example,DC=com"

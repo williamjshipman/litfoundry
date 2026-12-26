@@ -11,6 +11,7 @@ from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
+from litfoundry.api.pagination import parse_offset_pagination
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
 from litfoundry.catalog import AuditEvent, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
@@ -863,6 +864,16 @@ def revoke_user_sessions_endpoint(user_id):
         db_session.remove()
 
 
+def _audit_details(details: str | None):
+    """Decode structured audit details without discarding legacy text."""
+    if details is None:
+        return None
+    try:
+        return json.loads(details)
+    except json.JSONDecodeError:
+        return details
+
+
 @bp.route("/audit-events", methods=["GET"])
 def get_audit_events():
     """Get audit events with optional filters.
@@ -893,16 +904,7 @@ def get_audit_events():
         actor_user_id_filter = request.args.get("actor_user_id")
         status_filter = request.args.get("status")
 
-        try:
-            limit = int(request.args.get("limit", 100))
-            limit = min(limit, 1000)
-        except (ValueError, TypeError):
-            limit = 100
-
-        try:
-            offset = int(request.args.get("offset", 0))
-        except (ValueError, TypeError):
-            offset = 0
+        limit, offset = parse_offset_pagination(100, 1000)
 
         # Build query
         query = db_session.query(AuditEvent)
@@ -933,7 +935,7 @@ def get_audit_events():
                         "action": event.action,
                         "resource_type": event.resource_type,
                         "resource_id": event.resource_id,
-                        "details": json.loads(event.details) if event.details else None,
+                        "details": _audit_details(event.details),
                         "status": event.status,
                         "error_message": event.error_message,
                         "request_id": event.request_id,

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import URL, Engine
+from sqlalchemy.engine import URL, Connection, Engine
 from sqlalchemy.pool import NullPool
 
 # Track if pragmas event handler is already registered
@@ -62,7 +62,9 @@ def create_catalog_engine(catalog_path: Path, *, require_existing: bool = False)
     return engine
 
 
-def run_alembic_upgrade(catalog_path: Path, target_revision: str = "head") -> None:
+def run_alembic_upgrade(
+    catalog_path: Path, target_revision: str = "head", *, connection: Connection | None = None
+) -> None:
     """Run Alembic migrations for the catalogue database.
 
     This function handles both baseline initialization and future migrations:
@@ -74,6 +76,7 @@ def run_alembic_upgrade(catalog_path: Path, target_revision: str = "head") -> No
     Args:
         catalog_path: Path to the catalog.sqlite database file
         target_revision: Target revision (default: 'head')
+        connection: Optional caller-owned transaction on an initialized catalogue.
 
     """
     import sqlite3
@@ -81,51 +84,52 @@ def run_alembic_upgrade(catalog_path: Path, target_revision: str = "head") -> No
     catalog_path = Path(catalog_path)
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Bootstrap: Create baseline schema using direct sqlite3
-    # This avoids Alembic's engine_from_config() Windows path issues
-    conn = sqlite3.connect(str(catalog_path))
-    try:
-        cursor = conn.cursor()
+    if connection is None:
+        # Bootstrap: Create baseline schema using direct sqlite3
+        # This avoids Alembic's engine_from_config() Windows path issues
+        conn = sqlite3.connect(str(catalog_path))
+        try:
+            cursor = conn.cursor()
 
-        # Create alembic_version table (required by Alembic)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS alembic_version (
-                version_num VARCHAR(32) NOT NULL,
-                PRIMARY KEY (version_num)
-            )
-        """)
-
-        # Check if baseline already applied
-        cursor.execute("SELECT version_num FROM alembic_version LIMIT 1")
-        already_applied = cursor.fetchone() is not None
-
-        if not already_applied:
-            # Create baseline schema tables (from 001_baseline.py)
+            # Create alembic_version table (required by Alembic)
             cursor.execute("""
-                CREATE TABLE IF NOT EXISTS schema_meta (
-                    version INTEGER NOT NULL,
-                    schema_name VARCHAR NOT NULL,
-                    last_updated DATETIME NOT NULL,
-                    PRIMARY KEY (schema_name)
+                CREATE TABLE IF NOT EXISTS alembic_version (
+                    version_num VARCHAR(32) NOT NULL,
+                    PRIMARY KEY (version_num)
                 )
             """)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS system_settings (
-                    key VARCHAR NOT NULL,
-                    value TEXT,
-                    last_updated DATETIME NOT NULL,
-                    PRIMARY KEY (key)
-                )
-            """)
-            cursor.execute(
-                "INSERT INTO schema_meta (version, schema_name, last_updated) "
-                "VALUES (1, 'litfoundry', CURRENT_TIMESTAMP)"
-            )
-            cursor.execute("INSERT INTO alembic_version (version_num) VALUES ('001_baseline')")
 
-        conn.commit()
-    finally:
-        conn.close()
+            # Check if baseline already applied
+            cursor.execute("SELECT version_num FROM alembic_version LIMIT 1")
+            already_applied = cursor.fetchone() is not None
+
+            if not already_applied:
+                # Create baseline schema tables (from 001_baseline.py)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS schema_meta (
+                        version INTEGER NOT NULL,
+                        schema_name VARCHAR NOT NULL,
+                        last_updated DATETIME NOT NULL,
+                        PRIMARY KEY (schema_name)
+                    )
+                """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS system_settings (
+                        key VARCHAR NOT NULL,
+                        value TEXT,
+                        last_updated DATETIME NOT NULL,
+                        PRIMARY KEY (key)
+                    )
+                """)
+                cursor.execute(
+                    "INSERT INTO schema_meta (version, schema_name, last_updated) "
+                    "VALUES (1, 'litfoundry', CURRENT_TIMESTAMP)"
+                )
+                cursor.execute("INSERT INTO alembic_version (version_num) VALUES ('001_baseline')")
+
+            conn.commit()
+        finally:
+            conn.close()
 
     # Future migrations: Use Alembic's programmatic API
     # This ensures schema changes are properly tracked and can be reversed
@@ -145,6 +149,10 @@ def run_alembic_upgrade(catalog_path: Path, target_revision: str = "head") -> No
 
         alembic_cfg.set_main_option("sqlalchemy.url", db_url)
         alembic_cfg.set_main_option("script_location", str(migrations_dir))
+
+        alembic_cfg.attributes["programmatic"] = True
+        if connection is not None:
+            alembic_cfg.attributes["connection"] = connection
 
         # Run Alembic upgrade with target revision
         # This applies any migrations beyond the baseline

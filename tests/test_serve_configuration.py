@@ -13,6 +13,8 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from litfoundry.app import create_app
 from litfoundry.config import Config
 from litfoundry.initialization import initialize_data_root
@@ -229,3 +231,68 @@ class TestServeConfiguration:
                         f"Readiness check failed; fix not working. Got {response.status_code}"
                     )
                     assert response.json["status"] == "ready"
+
+
+@pytest.mark.parametrize(
+    "mode,scheme,secure", [("workstation", "http", False), ("server", "https", True)]
+)
+def test_production_session_cookie_flags_and_csrf(tmp_path, mode, scheme, secure):
+    """Verify session cookie flags and CSRF through actual server startup."""
+    from litfoundry.server import start_server
+
+    initialize_data_root(tmp_path)
+    with mock.patch("waitress.serve") as waitress_serve:
+        start_server(tmp_path, port=5080, mode=mode)
+    app = waitress_serve.call_args.args[0]
+    assert waitress_serve.call_args.kwargs["host"] == "127.0.0.1"
+    assert app.config["JWT_COOKIE_SECURE"] is secure
+    with app.test_client() as client:
+        login_test_admin(app, client)
+        base_url = f"{scheme}://localhost:5080"
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "AdminPass123"},
+            base_url=base_url,
+        )
+        assert response.status_code == 200
+        cookies = response.headers.getlist("Set-Cookie")
+        for name in ("access_token_cookie", "refresh_token_cookie"):
+            header = next(value for value in cookies if value.startswith(f"{name}="))
+            assert ("; Secure" in header) is secure
+            assert "; HttpOnly" in header and "; SameSite=Lax" in header
+        for name in ("csrf_access_token", "csrf_refresh_token"):
+            header = next(value for value in cookies if value.startswith(f"{name}="))
+            assert ("; Secure" in header) is secure
+            assert "; HttpOnly" not in header
+        assert client.get("/api/v1/auth/me", base_url=base_url).status_code == 200
+        assert client.post("/api/v1/auth/logout", base_url=base_url).status_code == 403
+        csrf = client.get_cookie("csrf_access_token").value
+        assert (
+            client.post(
+                "/api/v1/auth/logout",
+                headers={"X-CSRF-TOKEN": csrf},
+                base_url=base_url,
+            ).status_code
+            == 200
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,address",
+    [
+        ("workstation", None),
+        ("workstation", "0.0.0.0"),
+        ("server", "127.0.0.1"),
+        (None, "127.0.0.1"),
+    ],
+)
+def test_insecure_cookie_not_enabled_outside_loopback_workstation(mode, address):
+    """A direct factory call cannot enable HTTP cookies for an unsafe listener."""
+    app = create_app(
+        {
+            "LITFOUNDRY_RUN_MODE": mode,
+            "LITFOUNDRY_BIND_ADDRESS": address,
+            "JWT_COOKIE_SECURE": False,
+        }
+    )
+    assert app.config["JWT_COOKIE_SECURE"] is True

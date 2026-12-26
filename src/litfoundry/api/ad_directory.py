@@ -4,12 +4,14 @@ import json
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.admin import log_audit_event, require_admin
 from litfoundry.api.errors import ApiError
 from litfoundry.api.middleware import mutating_route
-from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding
+from litfoundry.auth.ad_provider import ActiveDirectoryProvider
+from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, RefreshToken, User
 from litfoundry.directory import (
     DirectoryBindError,
     DirectoryClient,
@@ -68,8 +70,17 @@ def set_directory_config():
     require_admin()
 
     data = request.get_json()
-    if not data:
+    if not isinstance(data, dict) or not data:
         raise ApiError("VALIDATION_ERROR", 400, "Request body required")
+
+    # Enable/disable is a separate operation, not an edit to a tested revision.
+    toggle = set(data) == {"enabled"}
+    if "enabled" in data and not toggle:
+        raise ApiError("VALIDATION_ERROR", 400, "Save and test settings before enabling")
+    if toggle:
+        if not isinstance(data["enabled"], bool):
+            raise ApiError("VALIDATION_ERROR", 400, "enabled must be a boolean")
+        return _toggle_directory(data["enabled"])
 
     # Validate required fields
     required = ["domain_name", "domain_controllers", "base_dn", "tls_mode"]
@@ -83,6 +94,7 @@ def set_directory_config():
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
+        db_session.execute(text("BEGIN IMMEDIATE"))
         config = db_session.query(DirectoryConfig).filter_by(id=1).first()
 
         if config:
@@ -119,8 +131,15 @@ def set_directory_config():
                         data["service_account_password"]
                     )
 
+            if "ca_bundle_pem" in data:
+                config.ca_bundle_pem_encrypted = (
+                    encrypt_secret(data["ca_bundle_pem"]) if data["ca_bundle_pem"] else None
+                )
+
+            _revoke_ad_sessions(db_session)
             config.enabled = False  # Require test before enabling
             config.last_test_passed_revision = None
+            config.last_directory_success_at = None
             config.directory_revision += 1  # Increment revision on change
             config.updated_at = datetime.now(timezone.utc)
         else:
@@ -181,6 +200,47 @@ def set_directory_config():
         db_session.remove()
 
 
+def _revoke_ad_sessions(session):
+    """Permanently revoke existing AD families, including across disable/re-enable."""
+    ad_users = select(User.id).where(User.account_type == "active_directory")
+    session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id.in_(ad_users), RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(timezone.utc))
+    )
+    session.execute(
+        update(User)
+        .where(User.account_type == "active_directory")
+        .values(session_version=User.session_version + 1)
+    )
+
+
+def _toggle_directory(enabled: bool):
+    session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        session.execute(text("BEGIN IMMEDIATE"))
+        config = session.get(DirectoryConfig, 1)
+        if not config:
+            raise ApiError("VALIDATION_ERROR", 400, "No AD configuration found")
+        if enabled and (
+            not config.service_account_username
+            or not config.service_account_password_encrypted
+            or config.last_test_passed_revision != config.directory_revision
+        ):
+            raise ApiError(
+                "VALIDATION_ERROR", 400, "A passing test of the current configuration is required"
+            )
+        if config.enabled and not enabled:
+            _revoke_ad_sessions(session)
+        config.enabled = enabled
+        config.updated_at = datetime.now(timezone.utc)
+        session.commit()
+        log_audit_event("enable" if enabled else "disable", "directory_config", "1")
+        return jsonify({"message": "Configuration saved", "enabled": enabled}), 200
+    finally:
+        session.remove()
+
+
 @bp.route("", methods=["DELETE"])
 @mutating_route(admin_only=True)
 def delete_directory_config():
@@ -192,6 +252,7 @@ def delete_directory_config():
         config = db_session.query(DirectoryConfig).filter_by(id=1).first()
 
         if config:
+            _revoke_ad_sessions(db_session)
             db_session.delete(config)
 
             # Delete all directory bindings
@@ -227,62 +288,83 @@ def test_directory_connection():
         if not config.service_account_username or not config.service_account_password_encrypted:
             raise ApiError("VALIDATION_ERROR", 400, "Service account credentials required")
 
-        # Try to create the directory client
+        # Capture the immutable tested revision. A concurrent edit must never be
+        # marked tested by an earlier network request.
+        revision = config.directory_revision
+        created_at = config.created_at
+        controllers = json.loads(config.domain_controllers_json)
+        base_dn = config.base_dn
+        tls_mode = config.tls_mode
+        connection_timeout = config.connection_timeout_seconds
+        read_timeout = config.read_timeout_seconds
+        service_account_dn = config.service_account_username
+        ca_encrypted = config.ca_bundle_pem_encrypted
+        password_encrypted = config.service_account_password_encrypted
+        db_session.rollback()
+        success = False
+        checks = []
         try:
-            ca_bundle_path = None
-            if config.ca_bundle_pem_encrypted:
-                # For now, we'll skip the CA bundle file handling
-                # In production, this would write to a temp file
-                pass
+            ca_bundle_pem = decrypt_secret(ca_encrypted) if ca_encrypted else None
+            password = decrypt_secret(password_encrypted)
+            for controller in controllers:
+                try:
+                    client = DirectoryClient(
+                        domain_controllers=[controller],
+                        base_dn=base_dn,
+                        tls_mode=tls_mode,
+                        ca_bundle_pem=ca_bundle_pem,
+                        connection_timeout=connection_timeout,
+                        read_timeout=read_timeout,
+                    )
+                    client.connect_and_search(
+                        service_account_dn=service_account_dn,
+                        service_account_password=password,
+                        search_filter="(objectClass=*)",
+                        attributes=["cn"],
+                        base_only=True,
+                    )
+                    checks.append({"controller": controller, "success": True})
+                except (DirectoryConnectionError, DirectorySearchError, DirectoryBindError) as exc:
+                    checks.append(
+                        {"controller": controller, "success": False, "error": type(exc).__name__}
+                    )
+            success = bool(checks) and all(check["success"] for check in checks)
+        except Exception:
+            # Never expose decrypted secrets or unsanitized LDAP exception text.
+            success = False
 
-            client = DirectoryClient(
-                domain_controllers=json.loads(config.domain_controllers_json),
-                base_dn=config.base_dn,
-                tls_mode=config.tls_mode,
-                ca_bundle_path=ca_bundle_path,
-                connection_timeout=config.connection_timeout_seconds,
-                read_timeout=config.read_timeout_seconds,
-            )
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        current = db_session.get(DirectoryConfig, 1)
+        if (
+            not current
+            or current.directory_revision != revision
+            or current.created_at != created_at
+        ):
+            raise ApiError("VALIDATION_ERROR", 400, "Configuration changed during test; test again")
+        current.last_test_passed_revision = revision if success else None
+        if success:
+            current.last_directory_success_at = datetime.now(timezone.utc)
+        elif current.enabled:
+            current.enabled = False
+            _revoke_ad_sessions(db_session)
+        db_session.commit()
+        log_audit_event(
+            "test" if success else "directory_check_failed",
+            "directory_config",
+            "1",
+            json.dumps(checks),
+            status="success" if success else "failure",
+        )
 
-            # Decrypt service account password
-            service_account_password = decrypt_secret(config.service_account_password_encrypted)
-
-            # Try to connect and search
-            try:
-                _result = client.connect_and_search(
-                    service_account_dn=config.service_account_username,
-                    service_account_password=service_account_password,
-                    search_filter="(objectClass=*)",
-                    attributes=["cn"],
-                )
-
-                # Test passed
-                config.last_test_passed_revision = config.directory_revision
-                config.last_directory_success_at = datetime.now(timezone.utc)
-                db_session.commit()
-
-                log_audit_event("test", "directory_config", "1", "Connection test passed")
-
-                return jsonify({"success": True, "message": "Directory connection successful"}), 200
-
-            except (DirectoryConnectionError, DirectorySearchError, DirectoryBindError) as e:
-                # Log diagnostic event
-                log_audit_event(
-                    "directory_check_failed",
-                    "directory",
-                    details=str(e),
-                    status="failure",
-                    error_message=str(e),
-                )
-
-                return jsonify(
-                    {"success": False, "message": "Connection test failed", "error": str(e)}
-                ), 400
-
-        except Exception as e:
-            return jsonify(
-                {"success": False, "message": "Failed to create directory client", "error": str(e)}
-            ), 400
+        return jsonify(
+            {
+                "success": success,
+                "message": "Directory connection successful"
+                if success
+                else "Connection test failed",
+                "checks": checks,
+            }
+        ), 200 if success else 400
 
     except ApiError:
         raise
@@ -323,6 +405,9 @@ def resolve_ad_user():
                 domain_controllers=json.loads(config.domain_controllers_json),
                 base_dn=config.base_dn,
                 tls_mode=config.tls_mode,
+                ca_bundle_pem=decrypt_secret(config.ca_bundle_pem_encrypted)
+                if config.ca_bundle_pem_encrypted
+                else None,
                 connection_timeout=config.connection_timeout_seconds,
                 read_timeout=config.read_timeout_seconds,
             )
@@ -341,12 +426,11 @@ def resolve_ad_user():
                 search_filter=search_filter,
             )
 
-            # Extract SID from raw bytes if necessary
-            sid_value = result["attributes"].get("objectSid")
-            if isinstance(sid_value, bytes):
-                # Convert bytes to SID string format (this is a simplified conversion)
-                # In production, use a proper ldap3 conversion function
-                sid_value = str(sid_value)
+            sid_value = ActiveDirectoryProvider()._extract_sid(
+                result["attributes"].get("objectSid")
+            )
+            if not sid_value:
+                raise ApiError("VALIDATION_ERROR", 400, "Directory user has no valid SID")
 
             return jsonify(
                 {

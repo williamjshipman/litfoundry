@@ -12,7 +12,7 @@ config = context.config
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
-if config.config_file_name is not None:
+if config.config_file_name is not None and not config.attributes.get("connection"):
     fileConfig(config.config_file_name)
 
 
@@ -34,7 +34,7 @@ def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
     # Use connection from config if provided (for programmatic use)
     connection = config.attributes.get("connection", None)
-    
+
     if connection:
         context.configure(connection=connection, target_metadata=None)
         with context.begin_transaction():

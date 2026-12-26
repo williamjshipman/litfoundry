@@ -85,7 +85,12 @@ def create_app(config: dict | None = None) -> Flask:
         # replacement or use a shared default.
         app.config["JWT_SECRET_KEY"] = signing_key
     app.config.setdefault("JWT_TOKEN_LOCATION", ["cookies"])
-    app.config.setdefault("JWT_COOKIE_SECURE", True)  # HTTPS only
+    # The production server supplies its actual listener address. Fail closed
+    # when it is unknown; only an explicit local workstation may use HTTP.
+    app.config["JWT_COOKIE_SECURE"] = not (
+        app.config.get("LITFOUNDRY_RUN_MODE") == "workstation"
+        and app.config.get("LITFOUNDRY_BIND_ADDRESS") in ("127.0.0.1", "::1")
+    )
     app.config.setdefault("JWT_COOKIE_CSRF_PROTECT", True)
     app.config.setdefault("JWT_REFRESH_COOKIE_PATH", "/api/v1/auth/refresh")
     app.config.setdefault("JWT_REFRESH_CSRF_COOKIE_PATH", "/")
