@@ -213,24 +213,10 @@ def project_permission(required_level: AccessLevel | str) -> Callable:
                 # Authorize
                 decision = authorize(user, project_id, db_session)
 
-                # Check if user can discover the project (can read it)
+                # Hide existence for every undiscoverable project, including
+                # explicit denials and nonexistent project IDs.
                 if decision.level == AccessLevel.NONE:
-                    # Check if project exists at all
-                    project_exists = (
-                        db_session.query(ProjectDirectory).filter_by(id=project_id).first()
-                        is not None
-                    )
-
-                    if project_exists:
-                        # Project exists but user can't see it, return 403
-                        raise ApiError(
-                            code="FORBIDDEN",
-                            status=403,
-                            message="Insufficient permissions for this project",
-                        )
-                    else:
-                        # Project doesn't exist, return 404 to not reveal existence
-                        raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+                    raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
 
                 # Check if user has sufficient level
                 if not decision.allows_action(required_level):
@@ -238,6 +224,26 @@ def project_permission(required_level: AccessLevel | str) -> Callable:
                         code="FORBIDDEN",
                         status=403,
                         message=f"Requires {required_level.value} access or higher",
+                    )
+
+                project = db_session.query(ProjectDirectory).filter_by(id=project_id).first()
+                if project and project.state_code == "deleting":
+                    raise ApiError(
+                        code="CONFLICT",
+                        status=409,
+                        message="Project unavailable",
+                        details={"detail": "PROJECT_UNAVAILABLE"},
+                    )
+                if (
+                    project
+                    and project.state_code == "archived"
+                    and request.method not in ("GET", "HEAD", "OPTIONS")
+                ):
+                    raise ApiError(
+                        code="CONFLICT",
+                        status=409,
+                        message="Project is archived",
+                        details={"detail": "PROJECT_ARCHIVED"},
                     )
 
                 # Store the user and decision in request context for the handler

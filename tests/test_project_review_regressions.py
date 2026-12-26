@@ -279,3 +279,136 @@ def test_list_projects_cursor_and_caller_relative_groups(app, accounts, db_sessi
     admin = client.get("/api/v1/projects", query_string={"limit": 5000}).get_json()
     assert admin["pagination"]["limit"] == 500
     assert {item["id"] for item in admin["items"]} == expected | {private, denied}
+
+
+def test_archive_and_delete_lifecycle(app, accounts, db_session, client):
+    """Archive/read-only/unarchive then delete into trash with real cookie auth."""
+    from sqlalchemy import text
+
+    from litfoundry.jobs.queue import JobQueue
+    from litfoundry.jobs.types import NonRetryableError
+
+    owner, headers = _signed_in(app, "reader")
+    other, other_headers = _signed_in(app, "owner")
+    created = owner.post("/api/v1/projects", json={"title": "Lifecycle"}, headers=headers)
+    assert created.status_code == 201
+    project_id = created.json["id"]
+    path = f"/api/v1/projects/{project_id}"
+    root = app.config["DATA_ROOT"]
+    assert other.post(path + "/archive", headers=other_headers).status_code == 404
+    assert owner.post(path + "/archive", headers={"Origin": "http://localhost"}).status_code == 403
+    assert owner.post(path + "/archive", headers=headers).json["state_code"] == "archived"
+    assert owner.get(path).json["state_code"] == "archived"
+    refused = owner.put(path + "/sharing", json={"visibility": "viewer"}, headers=headers)
+    assert refused.status_code == 409
+    assert refused.json["details"]["detail"] == "PROJECT_ARCHIVED"
+    engine = app.config["DB_SESSION_FACTORY"].session_factory.kw["bind"]
+    queue = JobQueue(engine)
+    with pytest.raises(NonRetryableError):
+        queue.enqueue("test", accounts["reader"], project_id)
+    assert owner.post(path + "/unarchive", headers=headers).json["state_code"] == "ready"
+    job_id = queue.enqueue("test", accounts["reader"], project_id)
+    assert owner.post(path + "/archive", headers=headers).status_code == 409
+    assert owner.delete(path, headers=headers).status_code == 400
+    assert other.delete(path + "?confirm=true", headers=other_headers).status_code == 404
+    assert (root / "projects" / project_id).exists()
+    deleted = owner.delete(path + "?confirm=true", headers=headers)
+    assert deleted.status_code == 200, deleted.json
+    assert deleted.json["deleted"] is True
+    assert queue.get_job(job_id).status.value == "cancelled"
+    assert not (root / "projects" / project_id).exists()
+    assert (root / "trash" / project_id / "project.sqlite").is_file()
+    for who in (owner, client):
+        listing = who.get("/api/v1/projects")
+        assert project_id not in {item["id"] for item in listing.json["items"]}
+    assert owner.get(path).status_code == 409
+    assert owner.delete(path + "?confirm=true", headers=headers).status_code == 200
+    with engine.connect() as conn:
+        actions = set(
+            conn.execute(
+                text("SELECT action FROM audit_events WHERE resource_id=:id"), {"id": project_id}
+            ).scalars()
+        )
+    assert {
+        "project_archived",
+        "project_unarchived",
+        "project_deleting",
+        "project_deleted",
+    } <= actions
+
+
+def test_delete_wait_timeout_leaves_inaccessible_project_for_retry(app, accounts):
+    """Do not move a project while a claimed job is still in flight."""
+    from litfoundry.jobs.queue import JobQueue
+
+    owner, headers = _signed_in(app, "reader")
+    created = owner.post("/api/v1/projects", json={"title": "Busy"}, headers=headers)
+    assert created.status_code == 201
+    project_id = created.json["id"]
+    path = f"/api/v1/projects/{project_id}"
+    engine = app.config["DB_SESSION_FACTORY"].session_factory.kw["bind"]
+    queue = JobQueue(engine, worker_id="test-worker")
+    job_id = queue.enqueue("test", accounts["reader"], project_id)
+    assert queue.claim().id == job_id
+    response = owner.delete(path + "?confirm=true", headers=headers)
+    assert response.status_code == 409, response.json
+    assert response.json["code"] == "PROJECT_BUSY"
+    assert queue.get_job(job_id).status.value == "cancelling"
+    assert (app.config["DATA_ROOT"] / "projects" / project_id).exists()
+    assert owner.get(path).status_code == 409
+    queue.mark_cancelled(job_id)
+    response = owner.delete(path + "?confirm=true", headers=headers)
+    assert response.status_code == 200, response.json
+    assert (app.config["DATA_ROOT"] / "trash" / project_id).exists()
+
+
+def test_lifecycle_discovery_and_trash_collision(app, accounts):
+    """Hidden projects and missing IDs are indistinguishable across lifecycle routes."""
+    owner, headers = _signed_in(app, "reader")
+    other, other_headers = _signed_in(app, "owner")
+    created = owner.post("/api/v1/projects", json={"title": "Lifecycle"}, headers=headers)
+    assert created.status_code == 201
+    project_id = created.json["id"]
+    path = f"/api/v1/projects/{project_id}"
+    missing_path = f"/api/v1/projects/{uuid4()}"
+
+    def lifecycle_responses(target):
+        return (
+            other.post(target + "/archive", headers=other_headers),
+            other.post(target + "/unarchive", headers=other_headers),
+            other.delete(target + "?confirm=true", headers=other_headers),
+        )
+
+    def assert_hidden(target):
+        for response in lifecycle_responses(target):
+            assert response.status_code == 404, response.json
+            assert response.json["code"] == "NOT_FOUND"
+            assert response.json["message"] == "Project not found"
+            assert set(response.json) == {"code", "message", "request_id"}
+
+    assert_hidden(missing_path)
+    assert_hidden(path)
+    sharing = owner.put(
+        path + "/sharing",
+        json={"visibility": "viewer", "acl": [{"user_id": accounts["owner"], "role": "deny"}]},
+        headers=headers,
+    )
+    assert sharing.status_code == 200, sharing.json
+    assert_hidden(path)
+    sharing = owner.put(path + "/sharing", json={"acl": []}, headers=headers)
+    assert sharing.status_code == 200, sharing.json
+    for response in lifecycle_responses(path):
+        assert response.status_code == 403, response.json
+        assert response.json["code"] == "FORBIDDEN"
+
+    root = app.config["DATA_ROOT"]
+    source = root / "projects" / project_id
+    collision = root / "trash" / project_id
+    collision.mkdir()
+    marker = collision / "untouched.txt"
+    marker.write_text("unrelated")
+    response = owner.delete(path + "?confirm=true", headers=headers)
+    assert response.status_code == 409, response.json
+    assert marker.read_text() == "unrelated"
+    assert source.is_dir()
+    assert owner.get(path).json["state_code"] == "ready"

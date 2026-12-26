@@ -267,6 +267,10 @@ export const ProjectWorkspacePage = defineComponent({
   const project = ref(null);
   const loading = ref(true);
   const error = ref(null);
+  const actionError = ref(null);
+  const actionPending = ref(false);
+  const deleteDialog = ref(false);
+  const confirmTitle = ref('');
 
   // Load project details
   const loadProject = async () => {
@@ -342,97 +346,79 @@ export const ProjectWorkspacePage = defineComponent({
 
     return h('div', { class: 'history-settings-tab' }, [
       h('h3', { class: 'text-xl font-bold text-gray-900 mb-6' }, 'Project Actions'),
+      actionError.value && h('p', { role: 'alert', class: 'text-red-700' }, actionError.value),
       
       h('div', { class: 'space-y-3' }, [
         !isArchived && !isDeleting && h('button', {
           class: 'w-full text-left px-4 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-900',
           onClick: archiveProject,
+          disabled: actionPending.value,
         }, 'Archive Project'),
         
         isArchived && !isDeleting && h('button', {
           class: 'w-full text-left px-4 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-900',
           onClick: unarchiveProject,
+          disabled: actionPending.value,
         }, 'Unarchive Project'),
 
         !isDeleting && h('button', {
           class: 'w-full text-left px-4 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg',
-          onClick: deleteProject,
+          onClick: () => { confirmTitle.value = ""; deleteDialog.value = true; },
+          disabled: actionPending.value,
         }, 'Delete Project'),
+      ]),
+      deleteDialog.value && h('section', { role: 'dialog', 'aria-label': 'Confirm project deletion', class: 'border border-gray-300 rounded p-4 mt-4' }, [
+        h('h4', 'Delete "' + project.value.title + '"?'),
+        h('p', 'Export is not yet available. Cancel deletion if you need a copy of the project.'),
+        h('button', { disabled: true, type: 'button' }, 'Export Project (unavailable)'),
+        h('label', { for: 'confirm-project-title' }, 'Type the project title to confirm'),
+        h('input', { id: 'confirm-project-title', type: 'text', value: confirmTitle.value,
+          onInput: (event) => { confirmTitle.value = event.target.value; } }),
+        h('button', { type: 'button', disabled: actionPending.value,
+          onClick: () => { deleteDialog.value = false; } }, 'Cancel'),
+        h('button', { type: 'button', disabled: actionPending.value || confirmTitle.value !== project.value.title,
+          onClick: deleteProject }, actionPending.value ? 'Deleting...' : 'Confirm Delete'),
       ]),
     ]);
   };
 
-  // Archive project
-  const archiveProject = async () => {
-    if (!confirm(`Archive "${project.value.title}"?`)) {
-      return;
-    }
+  const projectPath = '/projects/' + encodeURIComponent(projectId);
+  const formatActionError = (err) =>
+    err.requestId ? err.message + ' (Reference: ' + err.requestId + ')' : err.message;
 
+  const runStateAction = async (action) => {
+    if (actionPending.value) return;
+    actionError.value = null;
+    actionPending.value = true;
     try {
-      const response = await fetch(`/api/v1/projects/${projectId}/archive`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.message || 'Failed to archive project');
-      }
-
-      // Reload project
+      project.value = await apiClient.post(projectPath + '/' + action);
       await loadProject();
     } catch (err) {
-      error.value = err.message;
-      console.error('Failed to archive project:', err);
+      actionError.value = formatActionError(err);
+    } finally {
+      actionPending.value = false;
     }
   };
 
-  // Unarchive project
-  const unarchiveProject = async () => {
-    try {
-      const response = await fetch(`/api/v1/projects/${projectId}/unarchive`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.message || 'Failed to unarchive project');
-      }
-
-      // Reload project
-      await loadProject();
-    } catch (err) {
-      error.value = err.message;
-      console.error('Failed to unarchive project:', err);
-    }
+  const archiveProject = () => {
+    if (confirm('Archive "' + project.value.title + '"?')) runStateAction('archive');
   };
 
-  // Delete project
+  const unarchiveProject = () => runStateAction('unarchive');
+
   const deleteProject = async () => {
-    const title = prompt(`To confirm deletion of "${project.value.title}", type the project title:`);
-    if (title !== project.value.title) {
-      alert('Project title does not match. Deletion cancelled.');
-      return;
-    }
-
+    if (actionPending.value || confirmTitle.value !== project.value.title) return;
+    actionError.value = null;
+    actionPending.value = true;
     try {
-      const response = await fetch(`/api/v1/projects/${projectId}?confirm=true`, {
-        method: 'DELETE',
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.message || 'Failed to delete project');
-      }
-
-      // Redirect to home
+      await apiClient.delete(projectPath, { params: { confirm: true } });
+      deleteDialog.value = false;
       window.history.pushState(null, '', '/');
       window.dispatchEvent(new PopStateEvent('popstate'));
     } catch (err) {
-      error.value = err.message;
-      console.error('Failed to delete project:', err);
+      actionError.value = formatActionError(err);
+    } finally {
+      actionPending.value = false;
     }
   };
 

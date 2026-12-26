@@ -2,16 +2,17 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from flask_jwt_extended import create_access_token, create_refresh_token
-from sqlalchemy.orm import Session
+from sqlalchemy import text
+from sqlalchemy.orm import Session, scoped_session
 
-from litfoundry.catalog import AuthSettings, RefreshToken, User
+from litfoundry.catalog import AuthSettings, DirectoryConfig, RefreshToken, User
 
 
-def get_or_create_auth_settings(session: Session) -> AuthSettings:
+def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> AuthSettings:
     """Get or create the single auth_settings row."""
     settings = session.query(AuthSettings).filter_by(id=1).first()
     if not settings:
@@ -38,67 +39,58 @@ def get_or_create_auth_settings(session: Session) -> AuthSettings:
     return settings
 
 
-def create_token_pair(
+def _token_claims(
     user: User,
-    session: Session,
-    settings: Optional[AuthSettings] = None,
-) -> dict:
-    """Create access and refresh token pair with rotation tracking.
-
-    Args:
-        user: User object
-        session: SQLAlchemy session
-        settings: AuthSettings (will be fetched if not provided)
-
-    Returns:
-        Dict with access_token, refresh_token, and additional user info
-
-    """
-    if settings is None:
-        settings = get_or_create_auth_settings(session)
-
-    now = datetime.now(timezone.utc)
-    access_expires = timedelta(minutes=settings.access_token_minutes)
-    refresh_expires = timedelta(hours=settings.refresh_token_hours)
-
-    # Create tokens with additional claims
-    family_id = str(uuid4())
-    access_jti = str(uuid4())
-    refresh_jti = str(uuid4())
-
-    additional_claims = {
+    settings: AuthSettings,
+    session: Session | scoped_session[Session],
+) -> dict[str, Any]:
+    """Get claims from persisted account and configuration, never request data."""
+    claims = {
         "user_id": user.id,
         "username": user.username,
         "role": user.role,
-        "sv": user.session_version,  # session_version for revalidation
-        "ar": settings.revision,  # auth_settings.revision for revalidation
+        "provider": user.account_type,
+        "sv": user.session_version,
+        "ar": settings.revision,
     }
+    if user.account_type == "active_directory":
+        config = session.get(DirectoryConfig, 1)
+        if config is None or not config.enabled:
+            raise ValueError("Directory sessions are unavailable")
+        claims["directory_revision"] = config.directory_revision
+    return claims
 
+
+def _issue_pair(
+    user: User,
+    session: Session | scoped_session[Session],
+    settings: AuthSettings,
+    family_id: str,
+    refresh_jti: str,
+    now: datetime,
+) -> dict[str, Any]:
+    access_expires = timedelta(minutes=settings.access_token_minutes)
+    refresh_expires = timedelta(hours=settings.refresh_token_hours)
+    claims = {**_token_claims(user, settings, session), "family_id": family_id}
     access_token = create_access_token(
-        identity=user.id,
-        additional_claims={**additional_claims, "jti": access_jti},
-        expires_delta=access_expires,
+        identity=user.id, additional_claims=claims, expires_delta=access_expires
     )
-
     refresh_token = create_refresh_token(
         identity=user.id,
-        additional_claims={**additional_claims, "jti": refresh_jti, "family_id": family_id},
+        additional_claims={**claims, "jti": refresh_jti},
         expires_delta=refresh_expires,
     )
-
-    # Store refresh token for rotation tracking
-    refresh_token_obj = RefreshToken(
-        jti=refresh_jti,
-        user_id=user.id,
-        family_id=family_id,
-        expires_at=now + refresh_expires,
-        revoked_at=None,
-        replaced_by=None,
-        created_at=now,
+    session.add(
+        RefreshToken(
+            jti=refresh_jti,
+            user_id=user.id,
+            family_id=family_id,
+            expires_at=now + refresh_expires,
+            revoked_at=None,
+            replaced_by=None,
+            created_at=now,
+        )
     )
-    session.add(refresh_token_obj)
-    session.commit()
-
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -107,113 +99,103 @@ def create_token_pair(
     }
 
 
+def create_token_pair(
+    user: User,
+    session: Session | scoped_session[Session],
+    settings: Optional[AuthSettings] = None,
+) -> dict[str, Any]:
+    """Issue a tracked token family at sign-in and persist its refresh token."""
+    if settings is None:
+        settings = get_or_create_auth_settings(session)
+    if not user.active:
+        raise ValueError("Inactive account")
+    pair = _issue_pair(
+        user, session, settings, str(uuid4()), str(uuid4()), datetime.now(timezone.utc)
+    )
+    session.commit()
+    return pair
+
+
+def _revoke_family(
+    session: Session | scoped_session[Session], family_id: str, user_id: str, now: datetime
+) -> None:
+    """Revoke every live refresh token in the verified user's family."""
+    session.query(RefreshToken).filter_by(
+        family_id=family_id, user_id=user_id, revoked_at=None
+    ).update({"revoked_at": now}, synchronize_session=False)
+    session.commit()
+
+
 def rotate_refresh_token(
     old_jti: str,
     family_id: str,
     user_id: str,
-    session: Session,
-    settings: Optional[AuthSettings] = None,
-) -> tuple:
-    """Rotate a refresh token and return new token pair or raise if token was reused.
+    session: Session | scoped_session[Session],
+    *,
+    claims: dict[str, Any],
+) -> tuple[str, str]:
+    """Atomically rotate a verified refresh token; replay revokes its family.
 
-    Implements refresh token rotation with family revocation on reuse detection.
-
-    Args:
-        old_jti: JTI of the refresh token being used
-        family_id: Family ID for token rotation tracking
-        user_id: User ID
-        session: SQLAlchemy session
-        settings: AuthSettings (will be fetched if not provided)
-
-    Returns:
-        Tuple of (access_token, new_refresh_token)
-
-    Raises:
-        ValueError: If token was already used (reuse detected) or revoked
-
+    The SQLite writer lock is acquired before reading token state so two
+    simultaneous requests cannot both consume the same token.
     """
-    if settings is None:
-        settings = get_or_create_auth_settings(session)
+    session.execute(text("BEGIN IMMEDIATE"))
+    token = session.get(RefreshToken, old_jti)
+    if token is None or token.family_id != family_id or token.user_id != user_id:
+        raise ValueError("Invalid refresh token")
 
-    # Look up the refresh token
-    token_obj = session.query(RefreshToken).filter_by(jti=old_jti).first()
-
-    if not token_obj:
-        raise ValueError("Refresh token not found")
-
-    if token_obj.revoked_at:
-        raise ValueError("Refresh token has been revoked")
-
-    if token_obj.replaced_by:
-        # Token reuse detected - revoke entire family
-        now = datetime.now(timezone.utc)
-        family_tokens = session.query(RefreshToken).filter_by(family_id=family_id).all()
-        for ft in family_tokens:
-            if not ft.revoked_at:
-                ft.revoked_at = now
-        session.commit()
-        raise ValueError("Refresh token reuse detected - family revoked")
-
-    # Check expiry
     now = datetime.now(timezone.utc)
-    expires_at = token_obj.expires_at
+    # Check replacement first: a rotated token is revoked too, but replay
+    # must still revoke its replacement and all other members of the family.
+    if token.replaced_by is not None:
+        _revoke_family(session, family_id, user_id, now)
+        raise ValueError("Refresh token replay")
+    if token.revoked_at is not None:
+        raise ValueError("Revoked refresh token")
+
+    expires_at = token.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        raise ValueError("Expired refresh token")
 
-    if expires_at < now:
-        raise ValueError("Refresh token has expired")
+    user = session.get(User, user_id)
+    settings = session.get(AuthSettings, 1)
+    if (
+        user is None
+        or not user.active
+        or settings is None
+        or claims.get("sv") != user.session_version
+        or claims.get("ar") != settings.revision
+        or claims.get("provider") != user.account_type
+    ):
+        _revoke_family(session, family_id, user_id, now)
+        raise ValueError("Session no longer valid")
 
-    # Get user and create new pair
-    user = session.query(User).filter_by(id=user_id).first()
-    if not user:
-        raise ValueError("User not found")
+    if user.account_type == "active_directory":
+        config = session.get(DirectoryConfig, 1)
+        last_success = config.last_directory_success_at if config else None
+        if last_success is not None and last_success.tzinfo is None:
+            last_success = last_success.replace(tzinfo=timezone.utc)
+        if (
+            config is None
+            or not config.enabled
+            or claims.get("directory_revision") != config.directory_revision
+            or last_success is None
+            or now - last_success > timedelta(minutes=config.grace_period_minutes)
+        ):
+            _revoke_family(session, family_id, user_id, now)
+            raise ValueError("Directory session no longer valid")
 
-    # Mark old token as replaced
-    new_refresh_jti = str(uuid4())
-    token_obj.replaced_by = new_refresh_jti
-    session.add(token_obj)
-
-    # Create new token in same family
-    access_expires = timedelta(minutes=settings.access_token_minutes)
-    refresh_expires = timedelta(hours=settings.refresh_token_hours)
-
-    additional_claims = {
-        "user_id": user.id,
-        "username": user.username,
-        "role": user.role,
-        "sv": user.session_version,
-        "ar": settings.revision,
-    }
-
-    new_access_token = create_access_token(
-        identity=user.id,
-        additional_claims={**additional_claims, "jti": str(uuid4())},
-        expires_delta=access_expires,
-    )
-
-    new_refresh_token = create_refresh_token(
-        identity=user.id,
-        additional_claims={**additional_claims, "jti": new_refresh_jti, "family_id": family_id},
-        expires_delta=refresh_expires,
-    )
-
-    # Store new refresh token
-    new_token_obj = RefreshToken(
-        jti=new_refresh_jti,
-        user_id=user.id,
-        family_id=family_id,
-        expires_at=now + refresh_expires,
-        revoked_at=None,
-        replaced_by=None,
-        created_at=now,
-    )
-    session.add(new_token_obj)
+    new_jti = str(uuid4())
+    token.revoked_at = now
+    token.replaced_by = new_jti
+    pair = _issue_pair(user, session, settings, family_id, new_jti, now)
     session.commit()
+    return str(pair["access_token"]), str(pair["refresh_token"])
 
-    return new_access_token, new_refresh_token
 
-
-def revoke_user_sessions(user_id: str, session: Session) -> int:
+def revoke_user_sessions(user_id: str, session: Session | scoped_session[Session]) -> int:
     """Revoke all refresh tokens for a user (logout all sessions).
 
     Args:
@@ -245,7 +227,7 @@ def revoke_user_sessions(user_id: str, session: Session) -> int:
     return count
 
 
-def is_refresh_token_valid(jti: str, session: Session) -> bool:
+def is_refresh_token_valid(jti: str, session: Session | scoped_session[Session]) -> bool:
     """Check if a refresh token JTI is valid (exists, not revoked, not expired).
 
     Args:

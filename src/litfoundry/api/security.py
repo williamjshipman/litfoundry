@@ -194,7 +194,7 @@ def setup_security_middleware(app):
 
         # Add cache headers (check if request was authenticated)
         authenticated = hasattr(request, "user") and request.user is not None
-        add_cache_headers(response, authenticated=authenticated)
+        add_cache_headers(response, authenticated=authenticated or response.cache_control.no_store)
 
         # Log any query string tokens
         ignore_query_string_tokens()

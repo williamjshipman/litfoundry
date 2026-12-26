@@ -14,6 +14,7 @@ from litfoundry.auth.bootstrap import (
     is_bootstrap_token_expired,
     verify_bootstrap_token,
 )
+from litfoundry.auth.sessions import create_token_pair, rotate_refresh_token
 from litfoundry.auth.throttling import LoginThrottler, ThrottlingPolicy
 from litfoundry.catalog import AuthSettings, BootstrapToken, User
 
@@ -295,29 +296,28 @@ def login():
             else:
                 raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
 
+        # Trust only the provider's verified immutable user identity.
+        if user.account_type != provider_name:
+            raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
+
         # Update last login
         user.last_login_at = datetime.now(timezone.utc)
         db_session.add(user)
         db_session.commit()
 
-        # Create JWT tokens (include directory_revision claim for AD users)
-        from flask_jwt_extended import (
-            create_access_token,
-            create_refresh_token,
-            set_access_cookies,
-            set_refresh_cookies,
-        )
-
-        additional_claims = {}
+        # A successful directory bind is verified domain contact. Persist it
+        # alongside the directory revision used in the token claims.
         if provider_name == "active_directory":
-            from litfoundry.catalog import DirectoryConfig
-
             ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
-            if ad_config:
-                additional_claims["directory_revision"] = ad_config.directory_revision
+            if ad_config is None or not ad_config.enabled:
+                raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
+            ad_config.last_directory_success_at = datetime.now(timezone.utc)
 
-        access_token = create_access_token(identity=user.id, additional_claims=additional_claims)
-        refresh_token = create_refresh_token(identity=user.id)
+        from flask_jwt_extended import set_access_cookies, set_refresh_cookies
+
+        pair = create_token_pair(user, db_session, auth_settings)
+        access_token = pair["access_token"]
+        refresh_token = pair["refresh_token"]
 
         response_data = jsonify(
             {
@@ -332,6 +332,7 @@ def login():
         # Set JWT cookies
         set_access_cookies(response_data, access_token)
         set_refresh_cookies(response_data, refresh_token)
+        response_data.cache_control.no_store = True
 
         return response_data, 200
 
@@ -340,6 +341,50 @@ def login():
     except Exception:
         current_app.logger.exception("Login failed")
         raise ApiError(code="INTERNAL_ERROR", status=500, message="Login failed")
+    finally:
+        db_session.remove()
+
+
+@auth_bp.route("/refresh", methods=["POST"])
+def refresh():
+    """Rotate the HttpOnly refresh cookie and replace both session cookies."""
+    from flask_jwt_extended import (
+        get_jwt,
+        get_jwt_identity,
+        set_access_cookies,
+        set_refresh_cookies,
+        verify_jwt_in_request,
+    )
+    from flask_jwt_extended.exceptions import CSRFError
+
+    try:
+        # A refresh token must be presented in its cookie, not an access
+        # token or an Authorization header. The extension validates double-submit CSRF.
+        verify_jwt_in_request(refresh=True, locations=["cookies"])
+    except CSRFError:
+        raise ApiError(code="FORBIDDEN", status=403, message="CSRF verification failed") from None
+    except Exception:
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session") from None
+
+    claims = get_jwt()
+    user_id = get_jwt_identity()
+    jti = claims.get("jti")
+    family = claims.get("family_id")
+    if not all(isinstance(value, str) and value for value in (user_id, jti, family)):
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session")
+
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        access_token, refresh_token = rotate_refresh_token(
+            jti, family, user_id, db_session, claims=claims
+        )
+        response = jsonify({"success": True})
+        set_access_cookies(response, access_token)
+        set_refresh_cookies(response, refresh_token)
+        response.cache_control.no_store = True
+        return response, 200
+    except ValueError:
+        raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session") from None
     finally:
         db_session.remove()
 

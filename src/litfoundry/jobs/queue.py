@@ -288,18 +288,19 @@ class JobQueue:
                     return str(existing)
 
             # Insert new job
-            conn.execute(
+            inserted = conn.execute(
                 text(
                     """
                     INSERT INTO jobs (
                         id, project_id, user_id, type, status, scope_json, priority,
                         not_before, attempt, max_attempts, correlation_id, idempotency_key,
                         created_at, updated_at
-                    ) VALUES (
+                    ) SELECT
                         :id, :project_id, :user_id, :type, :status, :scope_json, :priority,
                         :not_before, :attempt, :max_attempts, :correlation_id, :idempotency_key,
                         :created_at, :updated_at
-                    )
+                    WHERE :project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
+                        WHERE id = :project_id AND state_code = 'ready')
                     """
                 ),
                 {
@@ -319,6 +320,9 @@ class JobQueue:
                     "updated_at": now,
                 },
             )
+
+            if not inserted.rowcount:
+                raise NonRetryableError("Project is not ready", "PROJECT_UNAVAILABLE")
 
         return job_id
 
@@ -354,6 +358,8 @@ class JobQueue:
                     SELECT id, user_id FROM jobs
                     WHERE status = :queued_status
                         AND not_before <= :now
+                        AND (project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
+                            WHERE id = jobs.project_id AND state_code = 'ready'))
                     ORDER BY priority DESC, created_at ASC
                     LIMIT 1
                     """
@@ -388,6 +394,9 @@ class JobQueue:
                         updated_at = :updated_at
                     WHERE id = :id
                         AND lease_owner IS NULL
+                        AND status = 'queued'
+                        AND (project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
+                            WHERE id = jobs.project_id AND state_code = 'ready'))
                     """
                 ),
                 {
@@ -1081,12 +1090,14 @@ class JobQueue:
         expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
 
         with self.catalog_engine.begin() as conn:
-            conn.execute(
+            inserted = conn.execute(
                 text(
                     """
                     INSERT INTO active_writers (id, job_id, project_id, scope,
                         lease_expires_at, registered_at)
-                    VALUES (:id, :job_id, :project_id, :scope, :expires_at, :now)
+                    SELECT :id, :job_id, :project_id, :scope, :expires_at, :now
+                    WHERE EXISTS (SELECT 1 FROM project_directory WHERE id=:project_id
+                        AND state_code = 'ready')
                     """
                 ),
                 {
@@ -1098,6 +1109,9 @@ class JobQueue:
                     "now": now,
                 },
             )
+
+            if not inserted.rowcount:
+                raise NonRetryableError("Project is not ready", "PROJECT_UNAVAILABLE")
 
         return writer_id
 
