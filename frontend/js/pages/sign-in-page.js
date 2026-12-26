@@ -57,6 +57,11 @@ export default {
         });
 
         if (response.ok) {
+          const data = await response.json();
+          if (data.user?.must_change_password) {
+            window.location.href = '/password-change';
+            return;
+          }
           const requested = new URLSearchParams(window.location.search).get('return_to') || '/';
           let returnPath = '/';
           try {

@@ -68,6 +68,10 @@ def create_app(config: dict | None = None) -> Flask:
     def remove_catalog_session(_error: BaseException | None) -> None:
         app.config["DB_SESSION_FACTORY"].remove()
 
+    from litfoundry.api.middleware import setup_write_coordination
+
+    setup_write_coordination(app)
+
     # Configure JWT
     if not app.config.get("JWT_SECRET_KEY"):
         signing_key = app.config.get("SECRET_KEY")
@@ -95,7 +99,9 @@ def create_app(config: dict | None = None) -> Flask:
         app.config["JWT_COOKIE_SECURE"] = False
 
     # Initialize JWT
-    JWTManager(app)
+    from litfoundry.auth.sessions import configure_session_validation
+
+    configure_session_validation(JWTManager(app))
 
     # Use custom JSON encoder for UUID and datetime serialization
     from litfoundry.api.serialization import LitFoundryJSONProvider
@@ -126,6 +132,8 @@ def create_app(config: dict | None = None) -> Flask:
     app.register_blueprint(auth.setup_bp)
     app.register_blueprint(projects.bp)
     app.register_blueprint(projects.users_bp)
+    app.register_blueprint(projects.admin_bp)
+    app.register_blueprint(projects.admin_users_bp)
     app.register_blueprint(jobs.jobs_bp)
 
     # Setup frontend SPA shell routes (must be after all other routes so it matches last)

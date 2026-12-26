@@ -1,51 +1,65 @@
-"""Middleware decorators for background jobs and write coordination."""
+"""Middleware for application-data writes and maintenance coordination."""
 
 import functools
 
-from flask import current_app
-from werkzeug.exceptions import ServiceUnavailable
+from flask import current_app, request
+from flask_jwt_extended import verify_jwt_in_request
+from sqlalchemy.engine import Engine
 
-from litfoundry.jobs.write import BarrierFrozen
+from litfoundry.api.errors import ApiError, catalogue_unavailable_error, handle_api_error
+from litfoundry.jobs.write import BarrierFrozen, WriteCoordinator
 
 
-def mutating_route(*args, **kwargs):
-    """Decorate endpoints that perform writes.
+def setup_write_coordination(app):
+    """Install a coordinator using the configured catalogue session's engine."""
+    engine = app.config["DB_SESSION_FACTORY"].session_factory.kw.get("bind")
+    if isinstance(engine, Engine):
+        app.config.setdefault("write_coordinator", WriteCoordinator(engine))
 
-    Wraps mutating API routes to:
-    - Register as an active writer
-    - Check the barrier (fails with 503 if frozen)
-    - Handle write scope conflicts
 
-    Usage:
-        @app.route("/api/v1/projects/<project_id>/records/<record_id>", methods=["PATCH"])
-        @mutating_route()
-        def update_record(project_id, record_id):
-            ...
+def mutating_route(func=None, *, project_scoped=False, authenticated=True, admin_only=False):
+    """Register an application-data write while its endpoint runs.
+
+    Catalogue writes (including project provisioning and lifecycle changes)
+    use an unscoped registry entry so they can coordinate with maintenance
+    without falsely blocking the very project they are trying to drain.
+    Existing-project writes can use project_scoped=True after authorization.
     """
 
     def decorator(f):
         @functools.wraps(f)
         def decorated_function(*route_args, **route_kwargs):
+            # Authenticate before touching the writer registry. Bootstrap is
+            # the sole unauthenticated application-data mutation.
+            if admin_only:
+                from litfoundry.api.admin import require_admin
+
+                require_admin()
+            elif authenticated:
+                verify_jwt_in_request()
             coordinator = current_app.config.get("write_coordinator")
-            if not coordinator:
-                # No coordinator configured, just call the function
-                return f(*route_args, **route_kwargs)
-
+            if coordinator is None:
+                raise catalogue_unavailable_error()
+            project_id = None
+            if project_scoped:
+                project_id = (request.view_args or {}).get("project_id")
+                if project_id is None:
+                    raise ApiError("VALIDATION_ERROR", 400, "Project ID required")
             try:
-                # The decorator context registers the write but doesn't block it
-                # The actual write coordination happens in the endpoint
-                return f(*route_args, **route_kwargs)
-
+                with coordinator.write_unit(project_id=project_id):
+                    return f(*route_args, **route_kwargs)
             except BarrierFrozen:
-                # Barrier is frozen, return 503 with Retry-After
-                response = ServiceUnavailable("Maintenance in progress")
-                response.headers["Retry-After"] = "2"  # Retry after 2 seconds
-                raise response
+                response = handle_api_error(
+                    ApiError("MAINTENANCE_IN_PROGRESS", 503, "Maintenance in progress")
+                )
+                response.headers["Retry-After"] = "2"
+                return response
+            except RuntimeError as exc:
+                if str(exc) in {"PROJECT_BUSY", "RECORD_LOCKED", "PROJECT_UNAVAILABLE"}:
+                    code = str(exc) if str(exc) != "PROJECT_UNAVAILABLE" else "CONFLICT"
+                    raise ApiError(code, 409, str(exc)) from exc
+                raise
 
         return decorated_function
 
-    # Handle both @mutating_route and @mutating_route() forms
-    if len(args) == 1 and callable(args[0]) and not kwargs:
-        return decorator(args[0])
-    else:
-        return decorator
+    return decorator(func) if callable(func) else decorator

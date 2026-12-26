@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from uuid import uuid4
 
+from litfoundry.auth.authorization import AccessLevel
 from litfoundry.jobs.queue import HEARTBEAT_INTERVAL_SECONDS, JobQueue
 
 logger = logging.getLogger(__name__)
@@ -45,15 +46,18 @@ class Worker:
         self,
         job_type: str,
         handler: Callable,
+        *,
+        required_role: AccessLevel | str = AccessLevel.EDITOR,
     ) -> None:
         """Register a job handler.
 
         Args:
             job_type: Type of job
             handler: Handler callable
+            required_role: Minimum project access for this handler.
 
         """
-        self.queue.register_handler(job_type, handler)
+        self.queue.register_handler(job_type, handler, required_role=required_role)
 
     def run(self) -> None:
         """Run the worker main loop.
@@ -156,13 +160,16 @@ class Worker:
         logger.debug(f"Heartbeat thread stopped for worker {self.worker_id}")
 
     def _renew_all_leases(self) -> None:
-        """Renew leases for all running jobs owned by this worker."""
+        """Renew leases until running or cancelling jobs have actually settled."""
         from sqlalchemy import text
 
         with self.catalog_engine.connect() as conn:
-            # Find all running jobs owned by this worker
+            # Cancellation is cooperative, so keep renewing until the handler finishes.
             result = conn.execute(
-                text("SELECT id FROM jobs WHERE lease_owner = :owner AND status = 'running'"),
+                text(
+                    "SELECT id FROM jobs WHERE lease_owner = :owner "
+                    "AND status IN ('running','cancelling')"
+                ),
                 {"owner": self.worker_id},
             )
             job_ids = [row[0] for row in result.fetchall()]

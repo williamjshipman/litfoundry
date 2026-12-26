@@ -5,9 +5,11 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy import text
 from sqlalchemy.orm import Session, scoped_session
 
-from litfoundry.api.errors import ApiError
+from litfoundry.api.errors import ApiError, get_or_create_request_id
+from litfoundry.api.middleware import mutating_route
 from litfoundry.auth import LocalProvider, create_user_with_password
 from litfoundry.auth.bootstrap import (
     delete_bootstrap_token_file,
@@ -16,7 +18,7 @@ from litfoundry.auth.bootstrap import (
 )
 from litfoundry.auth.sessions import create_token_pair, rotate_refresh_token
 from litfoundry.auth.throttling import LoginThrottler, ThrottlingPolicy
-from litfoundry.catalog import AuthSettings, BootstrapToken, User
+from litfoundry.catalog import AuditEvent, AuthSettings, BootstrapToken, RefreshToken, User
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
 setup_bp = Blueprint("setup", __name__, url_prefix="/api/v1/setup")
@@ -72,6 +74,7 @@ def setup_status():
 
 
 @setup_bp.route("/admin", methods=["POST"])
+@mutating_route(authenticated=False)
 def setup_admin():
     """Complete first-run setup by creating the admin account.
 
@@ -192,10 +195,8 @@ def login():
         password = data.get("password", "").strip()
         provider_name = data.get("provider", "local").strip()
 
-        # Get client IP address (handle proxies)
+        # Only trust the peer address or an address rewritten by the trusted proxy middleware.
         client_ip = request.remote_addr or "unknown"
-        if request.headers.get("X-Forwarded-For"):
-            client_ip = request.headers.get("X-Forwarded-For").split(",")[0].strip()
 
         if not username or not password:
             raise ApiError(
@@ -389,6 +390,127 @@ def refresh():
         db_session.remove()
 
 
+@auth_bp.route("/password", methods=["PUT"])
+@mutating_route()
+def change_password():
+    """Change the caller's local password and replace all previous sessions."""
+    from flask_jwt_extended import (
+        get_jwt,
+        get_jwt_identity,
+        set_access_cookies,
+        set_refresh_cookies,
+        verify_jwt_in_request,
+    )
+
+    verify_jwt_in_request()
+    data = request.get_json() or {}
+    if not isinstance(data, dict):
+        raise ApiError(code="VALIDATION_ERROR", status=400, message="Expected an object")
+    current = data.get("current_password")
+    new = data.get("new_password")
+    if not isinstance(current, str) or not isinstance(new, str):
+        raise ApiError(
+            code="VALIDATION_ERROR", status=400, message="Current and new passwords are required"
+        )
+
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        # Serialize password changes and session rotation with a catalogue write transaction.
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user = db_session.get(User, get_jwt_identity())
+        settings = db_session.get(AuthSettings, 1)
+        claims = get_jwt()
+        if (
+            user is None
+            or not user.active
+            or settings is None
+            or user.session_version != claims["sv"]
+            or settings.revision != claims["ar"]
+            or db_session.query(RefreshToken)
+            .filter_by(
+                user_id=user.id,
+                family_id=claims["family_id"],
+                revoked_at=None,
+                replaced_by=None,
+            )
+            .first()
+            is None
+        ):
+            raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session")
+        if user.account_type != "local":
+            raise ApiError(code="FORBIDDEN", status=403, message="Local password change only")
+        policy = json.loads(settings.password_policy_json)
+        min_length = max(8, int(policy.get("min_length", 8)))
+        new = new.strip()
+        if len(new) < min_length:
+            raise ApiError(
+                code="VALIDATION_ERROR",
+                status=400,
+                message=f"Password must be at least {min_length} characters",
+            )
+        provider = LocalProvider()
+        if provider.verify_credentials(user.username, current.strip(), db_session()) is None:
+            raise ApiError(code="FORBIDDEN", status=403, message="Invalid current password")
+        provider.change_password(user, new, db_session())
+        user.must_change_password = False
+        user.session_version += 1
+        now = datetime.now(timezone.utc)
+        db_session.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update(
+            {"revoked_at": now}, synchronize_session=False
+        )
+        if user.role == "admin":
+            db_session.add(
+                AuditEvent(
+                    id=str(uuid4()),
+                    actor_user_id=user.id,
+                    action="change_password",
+                    resource_type="user",
+                    resource_id=user.id,
+                    details=json.dumps({"changed": True}),
+                    status="success",
+                    request_id=get_or_create_request_id(),
+                    ip_address=request.remote_addr,
+                    created_at=now,
+                )
+            )
+        # Token creation commits password update, revocations and the new family together.
+        pair = create_token_pair(user, db_session, settings)
+        response = jsonify({"success": True})
+        set_access_cookies(response, pair["access_token"])
+        set_refresh_cookies(response, pair["refresh_token"])
+        response.cache_control.no_store = True
+        return response, 200
+    finally:
+        db_session.remove()
+
+
+@auth_bp.route("/logout", methods=["POST"])
+def logout():
+    """Revoke the caller's session family and clear both browser cookies."""
+    from flask_jwt_extended import (
+        get_jwt,
+        get_jwt_identity,
+        unset_jwt_cookies,
+        verify_jwt_in_request,
+    )
+
+    verify_jwt_in_request()
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        # Serialize with refresh rotation, including a concurrently issued replacement.
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        db_session.query(RefreshToken).filter_by(
+            user_id=get_jwt_identity(), family_id=get_jwt()["family_id"], revoked_at=None
+        ).update({"revoked_at": datetime.now(timezone.utc)}, synchronize_session=False)
+        db_session.commit()
+        response = jsonify({"success": True})
+        unset_jwt_cookies(response)
+        response.cache_control.no_store = True
+        return response, 200
+    finally:
+        db_session.remove()
+
+
 @auth_bp.route("/methods", methods=["GET"])
 def get_auth_methods():
     """Get the list of available authentication methods.
@@ -443,17 +565,13 @@ def get_me():
         }
 
     """
-    from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
+    from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 
-    # Verify JWT manually so we can provide better errors
-    try:
-        verify_jwt_in_request()
-    except Exception:
-        raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid or missing token")
+    # JWTManager revalidates persisted session state and provides structured errors.
+    verify_jwt_in_request()
 
     try:
-        jwt_data = get_jwt()
-        user_id = jwt_data.get("user_id") or get_jwt_identity()
+        user_id = get_jwt_identity()
 
         if not user_id:
             raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid token")
@@ -465,24 +583,6 @@ def get_me():
             if not user or not user.active:
                 raise ApiError(
                     code="UNAUTHENTICATED", status=401, message="User not found or inactive"
-                )
-
-            # Revalidate session version and auth settings revision
-            user_sv = jwt_data.get("sv")
-            if user_sv is not None and user_sv != user.session_version:
-                raise ApiError(
-                    code="UNAUTHENTICATED",
-                    status=401,
-                    message="Session invalidated by password change",
-                )
-
-            auth_settings = get_or_create_auth_settings(db_session)
-            user_ar = jwt_data.get("ar")
-            if user_ar is not None and user_ar != auth_settings.revision:
-                raise ApiError(
-                    code="UNAUTHENTICATED",
-                    status=401,
-                    message="Session invalidated by settings change",
                 )
 
             return jsonify(

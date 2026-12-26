@@ -8,6 +8,7 @@ from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.admin import log_audit_event, require_admin
 from litfoundry.api.errors import ApiError
+from litfoundry.api.middleware import mutating_route
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding
 from litfoundry.directory import (
     DirectoryBindError,
@@ -61,6 +62,7 @@ def get_directory_config():
 
 
 @bp.route("", methods=["PUT"])
+@mutating_route(admin_only=True)
 def set_directory_config():
     """Set or update the AD configuration."""
     require_admin()
@@ -180,6 +182,7 @@ def set_directory_config():
 
 
 @bp.route("", methods=["DELETE"])
+@mutating_route(admin_only=True)
 def delete_directory_config():
     """Delete the AD configuration and revoke AD sessions."""
     require_admin()
@@ -208,6 +211,7 @@ def delete_directory_config():
 
 
 @bp.route("/test", methods=["POST"])
+@mutating_route(admin_only=True)
 def test_directory_connection():
     """Test the directory connection and return sanitized results."""
     require_admin()

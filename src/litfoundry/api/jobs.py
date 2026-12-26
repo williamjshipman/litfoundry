@@ -5,10 +5,12 @@ from typing import cast
 
 from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import get_jwt_identity, jwt_required
-from sqlalchemy import text
+from sqlalchemy.orm import Session
 from werkzeug.exceptions import Forbidden, NotFound
 
 from litfoundry.api.errors import ApiError, catalogue_unavailable_error
+from litfoundry.auth.authorization import AccessLevel, authorize
+from litfoundry.catalog.models import User
 from litfoundry.jobs.queue import JobQueue
 
 jobs_bp = Blueprint("jobs", __name__, url_prefix="/api/v1/jobs")
@@ -60,57 +62,20 @@ def accepted_response(job_id: str, status: str, status_url: str):
 def get_user_role(user_id: str) -> str:
     """Get the user's role from the database."""
     engine = get_catalog_engine()
-    with engine.connect() as conn:
-        result = conn.execute(
-            text("SELECT role FROM users WHERE id = :id"),
-            {"id": user_id},
-        )
-        row = result.fetchone()
-        return row[0] if row else "viewer"
+    with Session(engine) as session:
+        user = session.get(User, user_id)
+        if user is None or not user.active:
+            raise ApiError(code="UNAUTHENTICATED", status=401, message="Authentication required")
+        return user.role or "user"
 
 
 def user_has_project_access(user_id: str, project_id: str, required_role: str = "viewer") -> bool:
-    """Check if user has required access to project.
-
-    Args:
-        user_id: User ID
-        project_id: Project ID
-        required_role: Minimum required role (viewer or editor)
-
-    Returns:
-        True if user has access, False otherwise
-
-    """
-    engine = get_catalog_engine()
-
-    with engine.connect() as conn:
-        # Admin users always have access
-        result = conn.execute(
-            text("SELECT role FROM users WHERE id = :id"),
-            {"id": user_id},
+    """Use the same current project authorization rules as project routes."""
+    with Session(get_catalog_engine()) as session:
+        user = session.get(User, user_id)
+        return user is not None and authorize(user, project_id, session).allows_action(
+            AccessLevel(required_role)
         )
-        row = result.fetchone()
-        if row and row[0] == "admin":
-            return True
-
-        # Check project ACL
-        result = conn.execute(
-            text(
-                "SELECT role FROM project_acl WHERE project_id = :project_id AND user_id = :user_id"
-            ),
-            {"project_id": project_id, "user_id": user_id},
-        )
-        row = result.fetchone()
-        if not row:
-            return False
-
-        user_role = row[0]
-        if required_role == "viewer":
-            return user_role in ("viewer", "editor")
-        elif required_role == "editor":
-            return bool(user_role == "editor")
-
-        return False
 
 
 @jobs_bp.route("", methods=["GET"])
@@ -237,18 +202,12 @@ def get_queue_health():
 def cancel_job(job_id: str):
     """Request cancellation; only the requester or administrator can cancel."""
     user_id = get_jwt_identity()
-    with get_catalog_engine().connect() as conn:
-        row = conn.execute(
-            text("SELECT role FROM users WHERE id = :id AND active = 1"),
-            {"id": user_id},
-        ).fetchone()
-    if row is None:
-        raise ApiError(code="FORBIDDEN", status=403, message="Job cancellation is not permitted")
+    user_role = get_user_role(user_id)
     queue = get_job_queue()
     job = queue.get_job(job_id)
     if job is None:
         raise NotFound("Job not found")
-    if job.user_id != user_id and row[0] != "admin":
+    if job.user_id != user_id and user_role != "admin":
         raise ApiError(code="FORBIDDEN", status=403, message="Job cancellation is not permitted")
 
     queue.cancel_job(job_id)

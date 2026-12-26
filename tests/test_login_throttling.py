@@ -165,17 +165,49 @@ class TestUserThrottlingPerIdentifier:
         )
         assert response.status_code == 429  # IP throttled
 
-        # Now simulate login from a different IP by spoofing X-Forwarded-For
-        # Create a new client context with different IP
+        # Direct clients cannot spoof their source IP through forwarded headers.
         response = client.post(
             "/api/v1/auth/login",
             json={"username": "admin", "password": "AdminPass123"},
             headers={"X-Forwarded-For": "192.168.1.100"},
         )
+        assert response.status_code == 429
+        # A genuinely different peer address still permits recovery.
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "AdminPass123"},
+            environ_overrides={"REMOTE_ADDR": "192.168.1.100"},
+        )
         # Admin from different IP should succeed (no per-identifier throttle for admin)
         assert response.status_code == 200
         data = response.get_json()
         assert data["user"]["username"] == "admin"
+
+    def test_trusted_proxy_uses_only_validated_forwarded_peer(self, app, admin_user_local):
+        """A trusted proxy's rightmost address is authoritative, not spoofed predecessors."""
+        from litfoundry.app import create_app
+
+        proxied = create_app({**app.config, "LITFOUNDRY_TRUSTED_PROXIES": "127.0.0.1"})
+        client = proxied.test_client()
+        for attempt in range(10):
+            response = client.post(
+                "/api/v1/auth/login",
+                json={"username": "admin", "password": "WrongPassword"},
+                headers={"X-Forwarded-For": f"203.0.113.{attempt + 1}, 192.0.2.10"},
+            )
+            assert response.status_code == 403
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "AdminPass123"},
+            headers={"X-Forwarded-For": "203.0.113.20, 192.0.2.10"},
+        )
+        assert response.status_code == 429
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "AdminPass123"},
+            headers={"X-Forwarded-For": "203.0.113.20, 192.0.2.11"},
+        )
+        assert response.status_code == 200
 
 
 class TestExponentialBackoff:

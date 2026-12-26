@@ -4,6 +4,7 @@ import pytest
 
 from litfoundry.app import create_app
 from litfoundry.initialization import initialize_data_root
+from tests.conftest import login_test_admin
 
 
 class TestAdminLogsEndpoint:
@@ -17,7 +18,9 @@ class TestAdminLogsEndpoint:
 
         response = client.get("/api/v1/admin/logs")
 
-        assert response.status_code in (200, 401, 403)
+        assert response.status_code == 401
+        assert response.json["code"] == "UNAUTHENTICATED"
+        assert "logs" not in response.json
 
     def test_logs_endpoint_returns_json(self, tmp_path):
         """Logs endpoint should return valid JSON."""
@@ -35,7 +38,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should return an array of log entries."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()
@@ -47,7 +50,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should return total and filtered counts."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()
@@ -61,7 +64,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should handle missing log file gracefully."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()
@@ -71,16 +74,14 @@ class TestAdminLogsEndpoint:
         assert data["logs"] == []
         assert data["total"] == 0
 
-    def test_logs_endpoint_without_data_root(self):
-        """Logs endpoint should handle missing data root gracefully."""
-        app = create_app(config={})
-        client = app.test_client()
+    def test_logs_endpoint_without_data_root(self, app):
+        """Authenticated admins can diagnose a missing logging root."""
+        client = login_test_admin(app, app.test_client())
+        app.config.pop("LITFOUNDRY_DATA_ROOT")
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()
-
-        # Should return error response
-        assert response.status_code in (503, 404, 200)
+        assert response.status_code == 503
         assert "logs" in data
         assert isinstance(data["logs"], list)
 
@@ -88,7 +89,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should validate and cap limit parameter."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Test with very large limit
         response = client.get("/api/v1/admin/logs?limit=5000")
@@ -101,7 +102,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should default to 100 if limit is invalid."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs?limit=invalid")
         data = response.get_json()
@@ -113,7 +114,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should accept level filter parameter."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Should not error with level filter
         response = client.get("/api/v1/admin/logs?level=ERROR")
@@ -124,7 +125,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should accept request_id filter parameter."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Should not error with request_id filter
         response = client.get("/api/v1/admin/logs?request_id=req-123")
@@ -137,7 +138,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should accept job_id filter parameter."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Should not error with job_id filter
         response = client.get("/api/v1/admin/logs?job_id=job-456")
@@ -150,7 +151,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should accept process filter parameter."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Should not error with process filter
         response = client.get("/api/v1/admin/logs?process=litfoundry-server")
@@ -161,7 +162,7 @@ class TestAdminLogsEndpoint:
         """Logs endpoint should support combined filter parameters."""
         initialize_data_root(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         # Should not error with multiple filters
         response = client.get("/api/v1/admin/logs?level=ERROR&process=server&limit=10")
@@ -192,7 +193,7 @@ class TestAdminLogsEndpoint:
             pytest.skip("Symlinks not supported on this system")
 
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs")
 
@@ -216,7 +217,7 @@ class TestAdminLogsEndpoint:
         log_file.write_text('not valid json\n{"valid": "json"}\nmore invalid')
 
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
-        client = app.test_client()
+        client = login_test_admin(app, app.test_client())
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()

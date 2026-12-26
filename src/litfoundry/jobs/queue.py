@@ -13,6 +13,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from litfoundry.auth.authorization import AccessLevel, authorize
+from litfoundry.catalog.models import User
 from litfoundry.jobs.types import (
     Job,
     JobProgress,
@@ -100,7 +102,7 @@ class JobContext:
         self.queue._check_cancelled(self.job.id)
 
         # Wait for barrier if it's raised
-        self.queue._wait_for_barrier()
+        self.queue._wait_for_barrier(self.job.id, self.worker_id)
 
         self._last_checkpoint = now
 
@@ -126,9 +128,6 @@ class JobContext:
             True if authorized, False otherwise
 
         """
-        if self.job.project_id is None:
-            return True  # System jobs have no project auth requirement
-
         return self.queue._check_authorization(self.job.user_id, self.job.project_id, required_role)
 
     def write_unit(
@@ -185,24 +184,13 @@ class WriteUnit:
 
     def __enter__(self) -> "WriteUnit":
         """Enter the write unit."""
-        # Register as active writer
+        # Admission and writer registration are atomic with respect to maintenance.
+        # The running job owns its project/record lease; do not test it against itself.
         self.writer_id = self.queue._register_active_writer(
             self.job_id,
             self.project_id,
             self.operation,
         )
-
-        # Check barrier (will block if frozen, raise BarrierFrozen on timeout)
-        self.queue._check_barrier_for_write()
-
-        # Check write scope conflicts
-        if self.operation == "records" and self.scope_json:
-            scope_data = json.loads(self.scope_json)
-            work_ids = scope_data.get("work_ids", [])
-            self.queue._check_record_locks(self.project_id, work_ids)
-        elif self.operation == "project":
-            self.queue._check_project_busy(self.project_id)
-
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -226,6 +214,7 @@ class JobQueue:
         self.catalog_engine = catalog_engine
         self.worker_id = worker_id or str(uuid4())
         self._job_handlers: Dict[str, Callable] = {}
+        self._job_required_roles: Dict[str, AccessLevel] = {}
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._running = False
         self._barrier_check_cache: Dict[str, Any] = {}
@@ -236,15 +225,22 @@ class JobQueue:
         self,
         job_type: str,
         handler: Callable[[JobContext], JobResult],
+        *,
+        required_role: AccessLevel | str = AccessLevel.EDITOR,
     ) -> None:
         """Register a job handler.
 
         Args:
             job_type: Type of job (e.g., "import", "merge")
             handler: Callable that executes the job
+            required_role: Minimum project access (editor for writes, viewer for reads).
 
         """
+        level = AccessLevel(required_role)
+        if level not in (AccessLevel.VIEWER, AccessLevel.EDITOR):
+            raise ValueError("Job handlers must require viewer or editor access")
         self._job_handlers[job_type] = handler
+        self._job_required_roles[job_type] = level
 
     def enqueue(
         self,
@@ -345,8 +341,7 @@ class JobQueue:
 
             # Check global concurrency limit before attempting claim
             result = conn.execute(
-                text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
-                {"running": JobStatus.RUNNING.value},
+                text("SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')"),
             )
             if int(result.scalar_one()) >= MAX_RUNNING_JOBS_GLOBAL:
                 return None
@@ -360,6 +355,26 @@ class JobQueue:
                         AND not_before <= :now
                         AND (project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
                             WHERE id = jobs.project_id AND state_code = 'ready'))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM active_writers aw WHERE aw.job_id=jobs.id
+                        )
+                        AND (
+                            COALESCE(json_extract(scope_json, '$.scope'), '')
+                                NOT IN ('records','project')
+                            OR (
+                                NOT EXISTS (
+                                    SELECT 1 FROM jobs held WHERE held.project_id=jobs.project_id
+                                      AND held.status IN ('running','cancelling')
+                                      AND json_extract(held.scope_json, '$.scope')
+                                            IN ('records','project')
+                                )
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM active_writers aw
+                                    WHERE aw.project_id=jobs.project_id
+                                      AND (aw.job_id IS NULL OR aw.scope IN ('records','project'))
+                                )
+                            )
+                        )
                     ORDER BY priority DESC, created_at ASC
                     LIMIT 1
                     """
@@ -377,8 +392,11 @@ class JobQueue:
 
             # Check per-user concurrency limit
             result = conn.execute(
-                text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
-                {"user_id": user_id, "running": JobStatus.RUNNING.value},
+                text(
+                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id "
+                    "AND status IN ('running','cancelling')"
+                ),
+                {"user_id": user_id},
             )
             if int(result.scalar_one()) >= MAX_RUNNING_JOBS_PER_USER:
                 return None
@@ -421,7 +439,21 @@ class JobQueue:
             if not row:
                 return None
 
-            return self._row_to_job(row)
+            job = self._row_to_job(row)
+            # Index locked works for running records jobs. Terminal/reclaimed
+            # jobs are excluded from conflict checks and their rows cleaned up.
+            if job.scope_json:
+                scope_data = json.loads(job.scope_json)
+                if scope_data.get("scope") == "records":
+                    for work_id in set(scope_data.get("work_ids", [])):
+                        conn.execute(
+                            text(
+                                "INSERT OR IGNORE INTO job_locked_works (job_id,work_id) "
+                                "VALUES (:id,:work_id)"
+                            ),
+                            {"id": job.id, "work_id": work_id},
+                        )
+            return job
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel a job.
@@ -444,6 +476,9 @@ class JobQueue:
                     SET status = CASE
                         WHEN status = :queued THEN :cancelled
                         ELSE :cancelling
+                    END,
+                    completed_at = CASE
+                        WHEN status = :queued THEN :updated_at ELSE completed_at
                     END,
                     updated_at = :updated_at
                     WHERE id = :id AND status IN (:queued, :running)
@@ -471,45 +506,36 @@ class JobQueue:
             progress: Final progress data
 
         """
+        self._finish_with_progress(job_id, JobStatus.COMPLETED, progress)
+
+    def _finish_with_progress(
+        self, job_id: str, status: JobStatus, progress: Optional[JobProgress]
+    ) -> None:
+        """Apply the worker's final outcome atomically, respecting pending cancellation."""
         now = datetime.now(timezone.utc)
         progress_json = json.dumps(progress.to_dict()) if progress else None
-
         with self.catalog_engine.begin() as conn:
-            # Validate state transition
-            result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return
-
-            current_status = JobStatus(row[0])
-            if current_status != JobStatus.RUNNING:
-                logger.warning(f"Cannot transition {current_status.value} -> completed")
-                return
-
             conn.execute(
-                text(
-                    """
+                text("""
                     UPDATE jobs SET
-                        status = :status,
-                        progress_json = :progress_json,
-                        completed_at = :completed_at,
+                        status = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE :status END,
+                        progress_json = COALESCE(:progress_json, progress_json),
+                        completed_at = :now,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
-                        updated_at = :updated_at
-                    WHERE id = :id
-                    """
-                ),
+                        updated_at = :now
+                    WHERE id = :id AND lease_owner = :worker
+                        AND status IN ('running', 'cancelling')
+                    """),
                 {
-                    "status": JobStatus.COMPLETED.value,
+                    "status": status.value,
                     "progress_json": progress_json,
-                    "completed_at": now,
+                    "now": now,
                     "id": job_id,
-                    "updated_at": now,
+                    "worker": self.worker_id,
                 },
             )
+            self._cleanup_finished_writes(conn)
 
     def mark_failed(
         self,
@@ -530,67 +556,51 @@ class JobQueue:
 
         """
         now = datetime.now(timezone.utc)
-
         with self.catalog_engine.begin() as conn:
-            # Get current job
-            result = conn.execute(
-                text(
-                    """
-                    SELECT attempt, max_attempts, status FROM jobs WHERE id = :id
-                    """
-                ),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return
-
-            attempt, max_attempts, current_status = row
-            current_status = JobStatus(current_status)
-
-            # Validate state transitions
-            if current_status not in (JobStatus.RUNNING, JobStatus.QUEUED):
-                logger.warning(f"Cannot transition {current_status.value} -> failed")
-                return
-
-            # Decide next status
-            if is_retryable and attempt < max_attempts:
-                status = JobStatus.QUEUED.value
-                next_attempt = attempt + 1
-            else:
-                status = JobStatus.FAILED.value
-                next_attempt = attempt
-
-            # Use JOB_FAILED for non-retryable failures
-            final_error_code = "JOB_FAILED" if status == JobStatus.FAILED.value else error_code
-
             conn.execute(
-                text(
-                    """
+                text("""
                     UPDATE jobs SET
-                        status = :status,
-                        attempt = :attempt,
-                        error_code = :error_code,
-                        error_message = :error_message,
-                        error_cause = :error_cause,
-                        completed_at = :completed_at,
+                        status = CASE
+                            WHEN status = 'cancelling' THEN 'cancelled'
+                            WHEN :retryable AND attempt < max_attempts THEN 'queued'
+                            ELSE 'failed'
+                        END,
+                        attempt = CASE
+                            WHEN status = 'running' AND :retryable AND attempt < max_attempts
+                            THEN attempt + 1 ELSE attempt
+                        END,
+                        error_code = CASE
+                            WHEN status = 'cancelling' THEN error_code
+                            WHEN :retryable AND attempt < max_attempts THEN :error_code
+                            ELSE 'JOB_FAILED'
+                        END,
+                        error_message = CASE
+                            WHEN status = 'cancelling' THEN error_message ELSE :error_message
+                        END,
+                        error_cause = CASE
+                            WHEN status = 'cancelling' THEN error_cause ELSE :error_cause
+                        END,
+                        completed_at = CASE
+                            WHEN status = 'running' AND :retryable AND attempt < max_attempts
+                            THEN NULL ELSE :now
+                        END,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
-                        updated_at = :updated_at
-                    WHERE id = :id
-                    """
-                ),
+                        updated_at = :now
+                    WHERE id = :id AND lease_owner = :worker
+                        AND status IN ('running', 'cancelling')
+                    """),
                 {
-                    "status": status,
-                    "attempt": next_attempt,
-                    "error_code": final_error_code,
+                    "retryable": is_retryable,
+                    "error_code": error_code,
                     "error_message": error_message,
                     "error_cause": error_cause,
-                    "completed_at": now,
+                    "now": now,
                     "id": job_id,
-                    "updated_at": now,
+                    "worker": self.worker_id,
                 },
             )
+            self._cleanup_finished_writes(conn)
 
     def execute_job(
         self,
@@ -617,22 +627,17 @@ class JobQueue:
         handler = self._job_handlers[job.type]
 
         try:
-            # Check authorization before starting
-            with self.catalog_engine.connect() as conn:
-                if job.project_id and not self._check_authorization_raw(
-                    conn, job.user_id, job.project_id, "editor"
-                ):
-                    self.mark_failed(
-                        job.id,
-                        "JOB_FAILED",
-                        "Permission denied",
-                        "FORBIDDEN",
-                    )
-                    return
+            self._check_cancelled(job.id)
+            # Recheck persisted authorization for the registered operation immediately
+            # before invoking the handler; the live account is authoritative.
+            if not self._check_authorization(
+                job.user_id, job.project_id, self._job_required_roles[job.type].value
+            ):
+                self.mark_failed(job.id, "JOB_FAILED", "Permission denied", "FORBIDDEN")
+                return
 
             # Create job context and execute
-            with self.catalog_engine.begin() as conn:
-                session = Session(bind=self.catalog_engine)
+            with Session(self.catalog_engine) as session:
                 ctx = JobContext(
                     job=job,
                     session=session,
@@ -641,22 +646,20 @@ class JobQueue:
                     worker_id=self.worker_id,
                 )
 
-                try:
-                    result = handler(ctx)
-
-                    if result.status == JobStatus.COMPLETED:
-                        self.mark_completed(job.id, result.progress)
-                    elif result.status == JobStatus.PARTIAL:
-                        self.mark_partial(job.id, result.progress)
-                    elif result.status == JobStatus.FAILED:
-                        self.mark_failed(
-                            job.id,
-                            result.error_code or "JOB_FAILED",
-                            result.error_message or "Unknown error",
-                            result.error_cause,
-                        )
-                finally:
-                    session.close()
+                result = handler(ctx)
+                if result.status == JobStatus.COMPLETED:
+                    self.mark_completed(job.id, result.progress)
+                elif result.status == JobStatus.PARTIAL:
+                    self.mark_partial(job.id, result.progress)
+                elif result.status == JobStatus.CANCELLED:
+                    self.mark_cancelled(job.id)
+                elif result.status == JobStatus.FAILED:
+                    self.mark_failed(
+                        job.id,
+                        result.error_code or "JOB_FAILED",
+                        result.error_message or "Unknown error",
+                        result.error_cause,
+                    )
 
         except JobCancelled:
             logger.info(f"Job {job.id} was cancelled")
@@ -701,45 +704,7 @@ class JobQueue:
             progress: Final progress data
 
         """
-        now = datetime.now(timezone.utc)
-        progress_json = json.dumps(progress.to_dict()) if progress else None
-
-        with self.catalog_engine.begin() as conn:
-            # Validate state transition
-            result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return
-
-            current_status = JobStatus(row[0])
-            if current_status != JobStatus.RUNNING:
-                logger.warning(f"Cannot transition {current_status.value} -> partial")
-                return
-
-            conn.execute(
-                text(
-                    """
-                    UPDATE jobs SET
-                        status = :status,
-                        progress_json = :progress_json,
-                        completed_at = :completed_at,
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        updated_at = :updated_at
-                    WHERE id = :id
-                    """
-                ),
-                {
-                    "status": JobStatus.PARTIAL.value,
-                    "progress_json": progress_json,
-                    "completed_at": now,
-                    "id": job_id,
-                    "updated_at": now,
-                },
-            )
+        self._finish_with_progress(job_id, JobStatus.PARTIAL, progress)
 
     def mark_cancelled(self, job_id: str) -> None:
         """Mark a job as cancelled.
@@ -748,42 +713,7 @@ class JobQueue:
             job_id: Job ID
 
         """
-        now = datetime.now(timezone.utc)
-
-        with self.catalog_engine.begin() as conn:
-            # Validate state transition
-            result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
-                {"id": job_id},
-            )
-            row = result.fetchone()
-            if not row:
-                return
-
-            current_status = JobStatus(row[0])
-            if current_status not in (JobStatus.CANCELLING, JobStatus.RUNNING):
-                logger.warning(f"Cannot transition {current_status.value} -> cancelled")
-                return
-
-            conn.execute(
-                text(
-                    """
-                    UPDATE jobs SET
-                        status = :status,
-                        completed_at = :completed_at,
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        updated_at = :updated_at
-                    WHERE id = :id
-                    """
-                ),
-                {
-                    "status": JobStatus.CANCELLED.value,
-                    "completed_at": now,
-                    "id": job_id,
-                    "updated_at": now,
-                },
-            )
+        self._finish_with_progress(job_id, JobStatus.CANCELLED, None)
 
     def get_job(self, job_id: str) -> Optional[Job]:
         """Get a job by ID.
@@ -864,7 +794,7 @@ class JobQueue:
             # Running jobs
             result = conn.execute(
                 text("""
-                    SELECT COUNT(*) FROM jobs WHERE status = 'running'
+                    SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')
                 """)
             )
             running_count = result.scalar()
@@ -883,7 +813,7 @@ class JobQueue:
             result = conn.execute(
                 text("""
                     SELECT DISTINCT lease_owner FROM jobs
-                    WHERE status = 'running' AND lease_expires_at > :now
+                    WHERE status IN ('running','cancelling') AND lease_expires_at > :now
                 """),
                 {"now": now},
             )
@@ -899,7 +829,7 @@ class JobQueue:
                     """),
                     {"worker_id": worker_id},
                 )
-                last_heartbeat = result.scalar()
+                last_heartbeat = self._parse_timestamp(result.scalar())
 
                 # Check if worker is still alive
                 is_alive = False
@@ -925,6 +855,17 @@ class JobQueue:
 
     def _reclaim_expired_leases(self, conn, now: datetime) -> None:
         """Reclaim expired leases by moving jobs back to queued or failed."""
+        # A cancelled worker must not restart its operation after a crash.
+        conn.execute(
+            text("""
+                UPDATE jobs SET status = 'cancelled', lease_owner = NULL,
+                    lease_expires_at = NULL, completed_at = :now, updated_at = :now
+                WHERE status = 'cancelling'
+                    AND (lease_expires_at IS NULL OR lease_expires_at <= :now)
+                """),
+            {"now": now},
+        )
+
         # Jobs with expired leases that haven't reached max attempts
         conn.execute(
             text(
@@ -973,6 +914,23 @@ class JobQueue:
             },
         )
 
+        self._cleanup_finished_writes(conn)
+
+    @staticmethod
+    def _cleanup_finished_writes(conn) -> None:
+        """Release record locks once a job is no longer a running writer."""
+        conn.execute(
+            text("""
+            DELETE FROM job_locked_works WHERE job_id IN (
+                SELECT id FROM jobs WHERE status NOT IN ('running','cancelling')
+                AND NOT EXISTS (SELECT 1 FROM active_writers aw WHERE aw.job_id=jobs.id)
+            )
+        """)
+        )
+        # Only the write context can unregister itself. A reclaimed job lease
+        # does not prove the old process stopped writing; offline recovery may
+        # clear abandoned registrations after all writers have stopped.
+
     def _renew_lease(self, job_id: str, worker_id: str) -> None:
         """Renew the lease for a running job."""
         now = datetime.now(timezone.utc)
@@ -986,7 +944,7 @@ class JobQueue:
                         updated_at = :now
                     WHERE id = :id
                         AND lease_owner = :owner
-                        AND status = :running
+                        AND status IN ('running','cancelling')
                     """
                 ),
                 {
@@ -994,19 +952,33 @@ class JobQueue:
                     "now": now,
                     "id": job_id,
                     "owner": worker_id,
-                    "running": JobStatus.RUNNING.value,
+                },
+            )
+
+            conn.execute(
+                text("""
+                    UPDATE active_writers SET lease_expires_at=:expires_at
+                    WHERE job_id=:id AND EXISTS (
+                        SELECT 1 FROM jobs WHERE id=:id AND lease_owner=:owner
+                            AND status IN ('running','cancelling')
+                    )
+                """),
+                {
+                    "id": job_id,
+                    "owner": worker_id,
+                    "expires_at": now + timedelta(seconds=LEASE_DURATION_SECONDS),
                 },
             )
 
     def _check_cancelled(self, job_id: str) -> None:
-        """Check if the job was cancelled and raise JobCancelled if so."""
+        """Stop a cancelled job or a job whose lease was reclaimed by another worker."""
         with self.catalog_engine.connect() as conn:
             result = conn.execute(
-                text("SELECT status FROM jobs WHERE id = :id"),
+                text("SELECT status, lease_owner FROM jobs WHERE id = :id"),
                 {"id": job_id},
             )
             row = result.fetchone()
-            if row and row[0] in (JobStatus.CANCELLING.value, JobStatus.CANCELLED.value):
+            if row is None or row[0] != JobStatus.RUNNING.value or row[1] != self.worker_id:
                 raise JobCancelled()
 
     def _update_progress(self, job_id: str, progress: JobProgress) -> None:
@@ -1021,114 +993,91 @@ class JobQueue:
                     UPDATE jobs SET
                         progress_json = :progress_json,
                         updated_at = :now
-                    WHERE id = :id
+                    WHERE id = :id AND lease_owner = :worker
+                        AND status IN ('running','cancelling')
                     """
                 ),
                 {
                     "progress_json": progress_json,
                     "now": now,
                     "id": job_id,
+                    "worker": self.worker_id,
                 },
             )
 
     def _check_authorization(
         self,
         user_id: str,
-        project_id: str,
+        project_id: Optional[str],
         required_role: str,
     ) -> bool:
-        """Check if user has required access to project."""
-        with self.catalog_engine.connect() as conn:
-            return self._check_authorization_raw(conn, user_id, project_id, required_role)
+        """Check the live requester and use the canonical project access rules."""
+        with Session(self.catalog_engine) as session:
+            user = session.get(User, user_id)
+            if user is None or not user.active:
+                return False
+            if project_id is None:
+                return True
+            return authorize(user, project_id, session).allows_action(AccessLevel(required_role))
 
-    def _check_authorization_raw(
-        self,
-        conn,
-        user_id: str,
-        project_id: str,
-        required_role: str,
-    ) -> bool:
-        """Check authorization using an existing connection."""
-        # Admin users always have access
-        result = conn.execute(
-            text("SELECT role FROM users WHERE id = :id"),
-            {"id": user_id},
-        )
-        row = result.fetchone()
-        if row and row[0] == "admin":
-            return True
-
-        # Check project ACL
-        result = conn.execute(
-            text(
-                "SELECT role FROM project_acl WHERE project_id = :project_id AND user_id = :user_id"
-            ),
-            {"project_id": project_id, "user_id": user_id},
-        )
-        row = result.fetchone()
-        if not row:
-            return False
-
-        # Simple role check (assumes editor includes all previous roles)
-        user_role = row[0]
-        if required_role == "viewer":
-            return user_role in ("viewer", "editor")
-        elif required_role == "editor":
-            return bool(user_role == "editor")
-
-        return False
-
-    def _register_active_writer(
-        self,
-        job_id: str,
-        project_id: str,
-        operation: str,
-    ) -> str:
-        """Register an active writer and return the registration ID."""
-        writer_id = str(uuid4())
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-
-        with self.catalog_engine.begin() as conn:
-            inserted = conn.execute(
-                text(
-                    """
-                    INSERT INTO active_writers (id, job_id, project_id, scope,
-                        lease_expires_at, registered_at)
-                    SELECT :id, :job_id, :project_id, :scope, :expires_at, :now
-                    WHERE EXISTS (SELECT 1 FROM project_directory WHERE id=:project_id
-                        AND state_code = 'ready')
-                    """
-                ),
-                {
-                    "id": writer_id,
-                    "job_id": job_id,
-                    "project_id": project_id,
-                    "scope": operation,
-                    "expires_at": expires_at,
-                    "now": now,
-                },
-            )
-
-            if not inserted.rowcount:
-                raise NonRetryableError("Project is not ready", "PROJECT_UNAVAILABLE")
-
-        return writer_id
-
-    def _unregister_active_writer(self, writer_id: str) -> None:
-        """Unregister an active writer."""
-        with self.catalog_engine.begin() as conn:
-            conn.execute(
-                text("DELETE FROM active_writers WHERE id = :id"),
-                {"id": writer_id},
-            )
-
-    def _wait_for_barrier(self) -> None:
-        """Wait for the barrier to be released if it's raised."""
-        from litfoundry.jobs.write import WriteCoordinator
+    def _register_active_writer(self, job_id: str, project_id: str, operation: str) -> str:
+        """Reauthorize a job and register its write, waiting for maintenance."""
+        from litfoundry.jobs.write import BarrierFrozen, WriteCoordinator
 
         coordinator = WriteCoordinator(self.catalog_engine)
-        coordinator._wait_for_barrier()
+        writer_id = str(uuid4())
+        while True:
+            self._check_cancelled(job_id)
+            job = self.get_job(job_id)
+            if job is None or job.project_id != project_id:
+                raise NonRetryableError(
+                    "Project is unavailable", "JOB_FAILED", "PROJECT_UNAVAILABLE"
+                )
+            if not self._check_authorization(job.user_id, project_id, "editor"):
+                raise NonRetryableError("Permission denied", "JOB_FAILED", "FORBIDDEN")
+            if not job.scope_json or json.loads(job.scope_json).get("scope") != operation:
+                raise NonRetryableError("Write scope mismatch", "JOB_FAILED", "INVALID_WRITE_SCOPE")
+            try:
+                coordinator._register_active_writer(
+                    writer_id,
+                    job_id,
+                    project_id,
+                    operation,
+                    require_ready=True,
+                    worker_id=self.worker_id,
+                )
+                return writer_id
+            except BarrierFrozen:
+                self._wait_for_barrier(job_id, self.worker_id)
+            except RuntimeError as exc:
+                if str(exc) == "PROJECT_UNAVAILABLE":
+                    raise NonRetryableError(
+                        "Project is unavailable", "JOB_FAILED", "PROJECT_UNAVAILABLE"
+                    ) from exc
+                if str(exc) == "JOB_LEASE_LOST":
+                    raise JobCancelled() from exc
+                raise
+
+    def _unregister_active_writer(self, writer_id: str) -> None:
+        from litfoundry.jobs.write import WriteCoordinator
+
+        WriteCoordinator(self.catalog_engine)._unregister_active_writer(writer_id)
+
+    def _wait_for_barrier(
+        self, job_id: Optional[str] = None, worker_id: Optional[str] = None
+    ) -> None:
+        """Pause a job while keeping cancellation and lease renewal responsive."""
+        from litfoundry.jobs.write import BarrierState, WriteCoordinator
+
+        coordinator = WriteCoordinator(self.catalog_engine)
+        heartbeat = time.monotonic()
+        while coordinator._get_barrier_state()["state"] != BarrierState.RELEASED:
+            if job_id and worker_id:
+                self._check_cancelled(job_id)
+                if time.monotonic() - heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                    self._renew_lease(job_id, worker_id)
+                    heartbeat = time.monotonic()
+            time.sleep(0.05)
 
     def _check_barrier_for_write(self) -> None:
         """Check barrier for a write operation."""
@@ -1174,8 +1123,7 @@ class JobQueue:
         with self.catalog_engine.connect() as conn:
             # Check global limit
             result = conn.execute(
-                text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
-                {"running": JobStatus.RUNNING.value},
+                text("SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')"),
             )
             global_running = int(result.scalar_one())
             if global_running >= MAX_RUNNING_JOBS_GLOBAL:
@@ -1186,8 +1134,11 @@ class JobQueue:
 
             # Check per-user limit
             result = conn.execute(
-                text("SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"),
-                {"user_id": user_id, "running": JobStatus.RUNNING.value},
+                text(
+                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id "
+                    "AND status IN ('running','cancelling')"
+                ),
+                {"user_id": user_id},
             )
             user_running = int(result.scalar_one())
             if user_running >= MAX_RUNNING_JOBS_PER_USER:
@@ -1213,29 +1164,30 @@ class JobQueue:
             if user_id:
                 result = conn.execute(
                     text(
-                        "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id AND status = :running"
+                        "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id "
+                        "AND status IN ('running','cancelling')"
                     ),
-                    {"user_id": user_id, "running": JobStatus.RUNNING.value},
+                    {"user_id": user_id},
                 )
             else:
                 result = conn.execute(
-                    text("SELECT COUNT(*) FROM jobs WHERE status = :running"),
-                    {"running": JobStatus.RUNNING.value},
+                    text("SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')"),
                 )
             return int(result.scalar_one())
 
     @staticmethod
+    def _parse_timestamp(value):
+        # Raw SQLite text() queries do not apply SQLAlchemy datetime conversion.
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if value is not None and value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value
+
+    @staticmethod
     def _row_to_job(row) -> Job:
         """Convert a database row to a Job object."""
-
-        def parse_timestamp(value):
-            # Raw SQLite text() query results do not apply SQLAlchemy's
-            # datetime conversion. Normalize the stored ISO values here.
-            if isinstance(value, str):
-                value = datetime.fromisoformat(value)
-            if value is not None and value.tzinfo is None:
-                value = value.replace(tzinfo=timezone.utc)
-            return value
+        parse_timestamp = JobQueue._parse_timestamp
 
         return Job(
             id=row[0],

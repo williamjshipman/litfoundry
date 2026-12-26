@@ -252,6 +252,25 @@ class TestAuditEvents:
         assert "events" in data
         assert isinstance(data["events"], list)
 
+    def test_audit_event_uses_server_request_id(self, client, db_session):
+        """The event correlates with the response, not a supplied header."""
+        _, user_id = _login_as_admin(client, db_session)
+        response = client.post(
+            "/api/v1/admin/users",
+            json={"username": "audited", "password": "SecurePass123"},
+            headers={"X-Request-ID": "untrusted"},
+        )
+        assert response.status_code == 201
+        from litfoundry.catalog import AuditEvent
+
+        event = (
+            db_session.query(AuditEvent)
+            .filter_by(actor_user_id=user_id, action="create_user", resource_id=response.json["id"])
+            .one()
+        )
+        assert event.request_id == response.headers["X-Request-ID"]
+        assert event.request_id != "untrusted"
+
     def test_audit_events_filter_by_action(self, client, db_session):
         """Audit events can be filtered by action."""
         _login_as_admin(client, db_session)
@@ -346,4 +365,5 @@ class TestAdminEndpointsSecurity:
     def test_unauthenticated_cannot_access_admin(self, client, db_session):
         """Unauthenticated user cannot access admin endpoints."""
         response = client.get("/api/v1/admin/users")
-        assert response.status_code == 403
+        assert response.status_code == 401
+        assert response.json["code"] == "UNAUTHENTICATED"

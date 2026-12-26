@@ -2,7 +2,62 @@
  * Project workspace page with tabs for different sections.
  */
 
-import { defineComponent, h, ref, onMounted } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { defineComponent, h, ref, onMounted, watch } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+
+
+/** Project audit trail from the real catalogue-backed change log. */
+const ProjectAuditLog = defineComponent({
+  props: ['projectId', 'apiClient', 'revision'],
+  setup(props) {
+    const entries = ref([]);
+    const error = ref(null);
+    const loading = ref(true);
+    const offset = ref(0);
+    const total = ref(0);
+    const limit = 50;
+
+    const load = async (start = 0) => {
+      loading.value = true;
+      error.value = null;
+      try {
+        const response = await props.apiClient.get(
+          '/projects/' + encodeURIComponent(props.projectId) + '/audit-events',
+          { params: { offset: start, limit } },
+        );
+        entries.value = response.items || [];
+        offset.value = start;
+        total.value = response.pagination?.total || 0;
+      } catch (err) {
+        error.value = err.message;
+      } finally {
+        loading.value = false;
+      }
+    };
+    onMounted(() => load());
+    watch(() => props.revision, () => load());
+
+    return () => h('section', { class: 'card project-audit-log' }, [
+      h('h2', 'Project Change Log'),
+      loading.value
+        ? h('p', 'Loading history...')
+        : error.value
+          ? h('div', [h('p', { role: 'alert' }, error.value),
+            h('button', { type: 'button', onClick: () => load(offset.value) }, 'Retry history')])
+          : entries.value.length === 0
+            ? h('p', 'No project changes recorded.')
+            : h('ul', entries.value.map(entry => h('li', { key: entry.id }, [
+              h('p', [entry.action + ' · ', entry.actor_user_id || 'System', ' · ', entry.created_at]),
+              entry.details && h('pre', { class: 'whitespace-pre-wrap' }, entry.details),
+            ]))),
+      !loading.value && !error.value && h('div', [
+        h('button', { type: 'button', disabled: offset.value === 0,
+          onClick: () => load(Math.max(0, offset.value - limit)) }, 'Previous history'),
+        h('button', { type: 'button', disabled: offset.value + limit >= total.value,
+          onClick: () => load(offset.value + limit) }, 'Next history'),
+      ]),
+    ]);
+  },
+});
 
 /**
  * Sharing Tab Component
@@ -19,6 +74,7 @@ const SharingTab = defineComponent({
   const showPublicEditWarning = ref(false);
   const selectedNewRole = ref('viewer');
   const selectedNewUserId = ref('');
+  const auditRevision = ref(0);
 
   const loadSharing = async () => {
     try {
@@ -31,9 +87,9 @@ const SharingTab = defineComponent({
     }
   };
 
-  const updateVisibility = async (newVisibility) => {
+  const updateVisibility = async (newVisibility, confirmed = false) => {
     try {
-      if (newVisibility === 'editor' && visibility.value !== 'editor') {
+      if (newVisibility === 'editor' && visibility.value !== 'editor' && !confirmed) {
         showPublicEditWarning.value = true;
         selectedNewRole.value = newVisibility;
         return;
@@ -41,11 +97,12 @@ const SharingTab = defineComponent({
       
       await apiClient.put(`/api/v1/projects/${projectId}/sharing`, {
         visibility: newVisibility,
-        public_edit_confirmation: newVisibility === 'editor',
+        public_edit_confirmation: confirmed || visibility.value === 'editor',
       });
       visibility.value = newVisibility;
       showPublicEditWarning.value = false;
       await loadSharing();
+      auditRevision.value++;
     } catch (error) {
       console.error('Failed to update visibility:', error);
     }
@@ -59,8 +116,7 @@ const SharingTab = defineComponent({
 
     try {
       const response = await apiClient.get('/api/v1/users/lookup', {
-        q: userSearchTerm.value,
-        limit: 10,
+        params: { q: userSearchTerm.value, limit: 10 },
       });
       userSearchResults.value = response.items || [];
     } catch (error) {
@@ -91,6 +147,7 @@ const SharingTab = defineComponent({
       userSearchTerm.value = '';
       userSearchResults.value = [];
       await loadSharing();
+      auditRevision.value++;
     } catch (error) {
       console.error('Failed to add ACL entry:', error);
     }
@@ -110,6 +167,7 @@ const SharingTab = defineComponent({
       });
       
       await loadSharing();
+      auditRevision.value++;
     } catch (error) {
       console.error('Failed to remove ACL entry:', error);
     }
@@ -169,7 +227,7 @@ const SharingTab = defineComponent({
         }, 'Cancel'),
         h('button', {
           class: 'btn-primary',
-          onClick: () => updateVisibility('editor'),
+          onClick: () => updateVisibility('editor', true),
         }, 'Confirm'),
       ]),
     ]),
@@ -196,9 +254,10 @@ const SharingTab = defineComponent({
               h('div', { class: 'user-item' }, [
                 h('span', user.username),
                 h('select', {
-                  value: 'viewer',
-                  onChange: (e) => addACLEntry(user.id, e.target.value),
+                  value: '',
+                  onChange: (e) => { if (e.target.value) addACLEntry(user.id, e.target.value); },
                 }, [
+                  h('option', { value: '', disabled: true }, 'Select access'),
                   h('option', { value: 'viewer' }, 'Viewer'),
                   h('option', { value: 'editor' }, 'Editor'),
                   h('option', { value: 'deny' }, 'Deny'),
@@ -251,6 +310,7 @@ const SharingTab = defineComponent({
         ]),
       ]),
     ]),
+    h(ProjectAuditLog, { projectId, apiClient, revision: auditRevision.value }),
   ]);
   },
 });
@@ -444,6 +504,7 @@ export const ProjectWorkspacePage = defineComponent({
       currentTab.value === 'overview' && renderOverviewTab(),
       currentTab.value === 'sharing' && h(SharingTab, { projectId, apiClient }),
       currentTab.value === 'history' && renderHistorySettingsTab(),
+      currentTab.value === 'history' && h(ProjectAuditLog, { projectId, apiClient, revision: project.value?.updated_at }),
     ]),
   ]);
   },

@@ -4,7 +4,7 @@ import logging
 from typing import Optional
 from urllib.parse import urlparse
 
-from flask import Response, request
+from flask import Response, g, request
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ def setup_security_middleware(app):
         add_security_headers(response, app)
 
         # Add cache headers (check if request was authenticated)
-        authenticated = hasattr(request, "user") and request.user is not None
+        authenticated = getattr(g, "session_verified", False)
         add_cache_headers(response, authenticated=authenticated or response.cache_control.no_store)
 
         # Log any query string tokens

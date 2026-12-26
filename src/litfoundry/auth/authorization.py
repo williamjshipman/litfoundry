@@ -189,11 +189,8 @@ def project_permission(required_level: AccessLevel | str) -> Callable:
         @wraps(func)
         def wrapper(*args, **kwargs):
             # Verify JWT authentication
-            try:
-                verify_jwt_in_request()
-                user_id = get_jwt_identity()
-            except Exception:
-                raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
+            verify_jwt_in_request()
+            user_id = get_jwt_identity()
 
             # Get the project_id from the request (either from URL or kwargs)
             project_id = request.view_args.get("project_id") or kwargs.get("project_id")

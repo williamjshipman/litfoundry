@@ -357,6 +357,52 @@ paths:
             Retry-After:
               schema:
                 type: integer
+  /auth/password:
+    put:
+      summary: Change the current local password
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: {type: string}
+                new_password: {type: string}
+      responses:
+        '200':
+          description: Password changed and replacement access and refresh cookies issued
+        '400':
+          description: Invalid password change request
+        '401':
+          description: Authentication required
+        '403':
+          description: Access, CSRF, current-password or account-type check failed
+  /auth/logout:
+    post:
+      summary: End the current session and clear authentication cookies
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Session ended and cookies cleared
+        '401':
+          description: Authentication required
+        '403':
+          description: CSRF verification failed
   /auth/refresh:
     post:
       summary: Rotate the browser session
@@ -664,6 +710,224 @@ paths:
           description: Project nonexistent or undiscoverable
         '409':
           description: Project unavailable
+  /admin/projects/{project_id}/quarantine:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Quarantine a damaged project
+      description: Administrator only.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/{project_id}/release:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Release a quarantined project
+      description: Administrator only; restores ready state after repair.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /projects/{project_id}/transfer-ownership:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Transfer project ownership
+      description: Owner or administrator only; destination must be active.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id]
+              properties:
+                owner_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/{project_id}/transfer-to:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Administrator transfer of project ownership
+      description: Administrator-only alias for transfer-ownership.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_id]
+              properties:
+                owner_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/users/{user_id}/transfer-projects:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Transfer all projects of a user
+      description: Administrator only; destination must be active.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_user_id]
+              properties:
+                to_user_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
+  /admin/projects/transfer-all:
+    post:
+      summary: Transfer all projects of a user
+      description: Administrator-only compatibility route.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from_user_id, to_user_id]
+              properties:
+                from_user_id: {type: string, format: uuid}
+                to_user_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation completed
+        '400':
+          description: Invalid request or destination account
+        '401':
+          description: Authentication required
+        '403':
+          description: Access or CSRF refused
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: Project unavailable
+        '503':
+          description: Maintenance in progress
   /projects/{project_id}/sharing:
     parameters:
     - name: project_id

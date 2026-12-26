@@ -96,7 +96,7 @@ def run_alembic_upgrade(catalog_path: Path, target_revision: str = "head") -> No
         """)
 
         # Check if baseline already applied
-        cursor.execute("SELECT version_num FROM alembic_version WHERE version_num = '001_baseline'")
+        cursor.execute("SELECT version_num FROM alembic_version LIMIT 1")
         already_applied = cursor.fetchone() is not None
 
         if not already_applied:
