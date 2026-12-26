@@ -7,7 +7,7 @@ import pytest
 
 from litfoundry.auth import ActiveDirectoryProvider
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, User
-from litfoundry.directory import DirectoryBindError, DirectoryConnectionError
+from litfoundry.directory import DirectoryBindError, DirectoryClient, DirectoryConnectionError
 
 
 @pytest.fixture
@@ -24,6 +24,8 @@ def directory_config():
     config.enabled = True
     config.domain_controllers_json = '["dc1.example.com:636"]'
     config.base_dn = "dc=example,dc=com"
+    config.netbios_name = "EXAMPLE"
+    config.upn_suffixes_json = '["example.com"]'
     config.tls_mode = "ldaps"
     config.ca_bundle_pem_encrypted = None
     config.connection_timeout_seconds = 5
@@ -134,6 +136,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -168,6 +171,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -204,6 +208,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -241,6 +246,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -275,6 +281,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -308,6 +315,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -334,7 +342,7 @@ class TestActiveDirectoryProvider:
                 # Verify search was called with UPN filter
                 mock_client.connect_and_search.assert_called_once()
                 call_args = mock_client.connect_and_search.call_args
-                assert "(userPrincipalName=" in call_args[1]["search_filter"]
+                assert call_args[1]["search_filter"] == "(userPrincipalName=jsmith@example.com)"
 
     def test_verify_credentials_successful_domain_name(
         self, ad_provider, directory_config, directory_identity_binding, test_user
@@ -348,6 +356,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -374,7 +383,7 @@ class TestActiveDirectoryProvider:
                 # Verify search was called with sAMAccountName filter
                 mock_client.connect_and_search.assert_called_once()
                 call_args = mock_client.connect_and_search.call_args
-                assert "(sAMAccountName=" in call_args[1]["search_filter"]
+                assert call_args[1]["search_filter"] == "(sAMAccountName=jsmith)"
 
     def test_verify_credentials_successful_bare_name(
         self, ad_provider, directory_config, directory_identity_binding, test_user
@@ -388,6 +397,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -421,6 +431,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 
@@ -528,6 +539,7 @@ class TestActiveDirectoryProvider:
         ]
 
         with patch("litfoundry.auth.ad_provider.DirectoryClient") as mock_client_class:
+            mock_client_class.escape_filter_value.side_effect = DirectoryClient.escape_filter_value
             with patch("litfoundry.auth.ad_provider.decrypt_secret") as mock_decrypt:
                 mock_decrypt.return_value = "decrypted_password"
 

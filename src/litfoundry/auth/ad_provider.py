@@ -16,7 +16,7 @@ from litfoundry.directory import (
 from litfoundry.secrets import decrypt_secret
 
 if TYPE_CHECKING:
-    from litfoundry.catalog import User
+    from litfoundry.catalog import DirectoryConfig, User
 
 
 class ActiveDirectoryProvider:
@@ -74,6 +74,12 @@ class ActiveDirectoryProvider:
                 self._pad_timing(start_time)
                 return None
 
+            # Validate and normalize the identifier before any directory access.
+            search_filter = self.build_search_filter(identifier, config)
+            if search_filter is None:
+                self._pad_timing(start_time)
+                return None
+
             # Get or create directory client
             try:
                 client = DirectoryClient(
@@ -92,10 +98,6 @@ class ActiveDirectoryProvider:
 
             # Decrypt service account password
             service_account_password = decrypt_secret(config.service_account_password_encrypted)
-
-            # Build search filter based on identifier format
-            escaped_identifier = DirectoryClient.escape_filter_value(identifier)
-            search_filter = self._build_search_filter(identifier, escaped_identifier)
 
             # Search for the user through the service account
             try:
@@ -183,23 +185,48 @@ class ActiveDirectoryProvider:
         if binding:
             raise ValueError("Password changes are not allowed for Active Directory users")
 
-    def _build_search_filter(self, identifier: str, escaped_identifier: str) -> str:
-        r"""Build an LDAP search filter based on identifier format.
+    @staticmethod
+    def build_search_filter(identifier: str, config: "DirectoryConfig") -> Optional[str]:
+        r"""Validate a configured-domain identifier and escape its LDAP filter value."""
+        if not identifier or identifier != identifier.strip():
+            return None
 
-        Supports:
-        - DOMAIN\sAMAccountName
-        - user@domain.com (UPN)
-        - sAMAccountName (bare name, searches in any domain)
-        """
+        account = identifier
+        attribute = "sAMAccountName"
         if "\\" in identifier:
-            # DOMAIN\sAMAccountName format
-            return f"(sAMAccountName={escaped_identifier})"
+            if identifier.count("\\") != 1 or "@" in identifier:
+                return None
+            domain, account = identifier.split("\\", 1)
+            if (
+                not config.netbios_name
+                or not domain
+                or domain.casefold() != config.netbios_name.casefold()
+            ):
+                return None
+            value = account
         elif "@" in identifier:
-            # UPN format
-            return f"(userPrincipalName={escaped_identifier})"
+            if identifier.count("@") != 1:
+                return None
+            account, suffix = identifier.split("@", 1)
+            suffixes = json.loads(config.upn_suffixes_json)
+            if (
+                not suffix
+                or not isinstance(suffixes, list)
+                or not any(
+                    isinstance(allowed, str) and allowed.casefold() == suffix.casefold()
+                    for allowed in suffixes
+                )
+            ):
+                return None
+            attribute = "userPrincipalName"
+            value = identifier
         else:
-            # Bare sAMAccountName - search by sAMAccountName
-            return f"(sAMAccountName={escaped_identifier})"
+            value = identifier
+
+        if not account or account != account.strip() or account.casefold() == "admin":
+            return None
+
+        return f"({attribute}={DirectoryClient.escape_filter_value(value)})"
 
     def _extract_sid(self, sid_value) -> Optional[str]:
         """Extract SID from ldap3 raw bytes or string.

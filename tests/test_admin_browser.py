@@ -111,6 +111,8 @@ def test_browser_ad_configuration_and_user_resolution(admin_user_local, browser_
     page.get_by_role("button", name="Configure Active Directory").click()
     for label, value in [
         ("Domain name", "example.test"),
+        ("NetBIOS name", "EXAMPLE"),
+        ("UPN suffixes (comma-separated)", "example.test"),
         ("Domain controllers (comma-separated)", "dc.example.test"),
         ("Base DN", "DC=example,DC=test"),
         ("Service account username", "CN=service,DC=example,DC=test"),

@@ -173,6 +173,53 @@ class TestStagedProvisioning:
         assert (final_path / "test.txt").exists()
         assert not staging_path.exists()
 
+    def test_staging_rename_retries_transient_windows_access_denial(self, tmp_path, monkeypatch):
+        """A transient sharing violation does not roll back a valid project."""
+        from litfoundry import project_files
+
+        project_id = str(uuid4())
+        staging = StagedProvisioning.create_staging_folder(tmp_path, project_id)
+        (staging / "test.txt").write_text("preserved")
+        original_replace = project_files.os.replace
+        calls = []
+
+        def replace(src, dst):
+            calls.append(src)
+            if len(calls) == 1:
+                denied = PermissionError("temporary Windows access denial")
+                denied.winerror = 5
+                raise denied
+            original_replace(src, dst)
+
+        monkeypatch.setattr(project_files.os, "replace", replace)
+        monkeypatch.setattr(project_files.time, "sleep", lambda _: None)
+        final = StagedProvisioning.commit_staging_folder(tmp_path, project_id)
+        assert len(calls) == 2
+        assert (final / "test.txt").read_text() == "preserved"
+        assert not staging.exists()
+
+    def test_staging_rename_denial_is_bounded_and_preserves_staging(self, tmp_path, monkeypatch):
+        """Permanent access denial still fails without moving or deleting staging."""
+        from litfoundry import project_files
+
+        project_id = str(uuid4())
+        staging = StagedProvisioning.create_staging_folder(tmp_path, project_id)
+        calls = []
+
+        def replace(src, dst):
+            calls.append(src)
+            denied = PermissionError("persistent Windows access denial")
+            denied.winerror = 5
+            raise denied
+
+        monkeypatch.setattr(project_files.os, "replace", replace)
+        monkeypatch.setattr(project_files.time, "sleep", lambda _: None)
+        with pytest.raises(OSError, match="Failed to rename staging folder"):
+            StagedProvisioning.commit_staging_folder(tmp_path, project_id)
+        assert len(calls) == 5
+        assert staging.is_dir()
+        assert not (staging.parent / project_id).exists()
+
     def test_cleanup_staging_folder(self, tmp_path):
         """Test cleaning up a staging folder on failure."""
         project_id = str(uuid4())

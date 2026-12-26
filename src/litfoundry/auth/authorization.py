@@ -196,7 +196,7 @@ def project_permission(required_level: AccessLevel | str) -> Callable:
             project_id = request.view_args.get("project_id") or kwargs.get("project_id")
             if not project_id:
                 raise ApiError(
-                    code="BAD_REQUEST", status=400, message="project_id not found in request"
+                    code="VALIDATION_ERROR", status=400, message="project_id not found in request"
                 )
 
             # Get database session
@@ -205,7 +205,7 @@ def project_permission(required_level: AccessLevel | str) -> Callable:
                 # Get user
                 user = db_session.query(User).filter_by(id=user_id).first()
                 if not user:
-                    raise ApiError(code="UNAUTHORIZED", status=401, message="User not found")
+                    raise ApiError(code="UNAUTHENTICATED", status=401, message="User not found")
 
                 # Authorize
                 decision = authorize(user, project_id, db_session)

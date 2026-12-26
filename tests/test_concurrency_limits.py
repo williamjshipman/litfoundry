@@ -1,8 +1,10 @@
 """Tests for job concurrency limits (task 1.6)."""
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -286,3 +288,65 @@ class TestConcurrencyLimits:
         # Current defaults: global=20, per-user=5
         assert MAX_RUNNING_JOBS_GLOBAL == 20
         assert MAX_RUNNING_JOBS_PER_USER == 5
+
+
+def test_claim_skips_saturated_requester_and_preserves_eligible_priority():
+    """A cancelling job still occupies capacity, but only for its own requester."""
+    tmpdir, _, engine = setup_test_db()
+    try:
+        queue = JobQueue(engine, "worker")
+        user_a = create_test_user(engine, "saturated")
+        user_b = create_test_user(engine, "other")
+        for _ in range(MAX_RUNNING_JOBS_PER_USER):
+            queue.enqueue("running", user_a)
+        running = [queue.claim() for _ in range(MAX_RUNNING_JOBS_PER_USER)]
+        assert all(running)
+        cancelling = running[0].id
+        assert queue.cancel_job(cancelling)
+        assert queue.get_job(cancelling).status == JobStatus.CANCELLING
+
+        blocked = queue.enqueue("blocked", user_a, priority=100)
+        low = queue.enqueue("low", user_b, priority=10)
+        high = queue.enqueue("high", user_b, priority=90)
+        assert queue.claim().id == high
+        assert queue.claim().id == low
+        assert queue.get_job(blocked).status == JobStatus.QUEUED
+        assert queue.claim() is None
+
+        # Only terminal cancellation frees the slot.
+        queue.mark_cancelled(cancelling)
+        assert queue.claim().id == blocked
+    finally:
+        engine.dispose()
+        tmpdir.cleanup()
+
+
+def test_concurrent_claims_skip_requester_that_reaches_limit():
+    """Two workers share capacity checks under the migrated SQLite write lock."""
+    tmpdir, _, engine = setup_test_db()
+    try:
+        queue = JobQueue(engine, "initial")
+        user_a = create_test_user(engine, "near-limit")
+        user_b = create_test_user(engine, "other")
+        for _ in range(MAX_RUNNING_JOBS_PER_USER - 1):
+            queue.enqueue("running", user_a)
+            assert queue.claim() is not None
+        first = queue.enqueue("first", user_a, priority=100)
+        second = queue.enqueue("second", user_a, priority=90)
+        other = queue.enqueue("other", user_b, priority=10)
+        barrier = Barrier(2)
+
+        def claim(worker_id):
+            worker = JobQueue(engine, worker_id)
+            barrier.wait(timeout=5)
+            return worker.claim()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claimed = list(pool.map(claim, ("worker-1", "worker-2")))
+        assert all(claimed)
+        assert {j.id for j in claimed} == {first, other}
+        assert queue.get_job(second).status == JobStatus.QUEUED
+        assert queue.get_running_jobs_count(user_a) == MAX_RUNNING_JOBS_PER_USER
+    finally:
+        engine.dispose()
+        tmpdir.cleanup()
