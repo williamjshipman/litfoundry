@@ -16,8 +16,10 @@ info:
     - `VALIDATION_ERROR` (400): Request body or parameters are invalid
     - `UNAUTHENTICATED` (401): Missing or invalid authentication
     - `FORBIDDEN` (403): Authenticated user lacks permission
+    - `AUTH_PROVIDER_DISABLED` (403): Requested authentication provider is disabled
     - `NOT_FOUND` (404): Resource does not exist
     - `CONFLICT` (409): Resource has been modified (optimistic concurrency)
+    - `DUPLICATE_SID` (409): Directory identity SID is already bound
     - `RECORD_LOCKED` (409): Record is locked by another operation
     - `PROJECT_BUSY` (409): Project is busy with another operation
     - `QUOTA_EXCEEDED` (409): Operation would exceed a quota

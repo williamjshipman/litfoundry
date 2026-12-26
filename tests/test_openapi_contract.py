@@ -69,9 +69,32 @@ def test_error_codes_documented():
     # Extract documented error codes from the error code list in description
     openapi_text = openapi_path.read_text()
 
-    # Verify all error codes are mentioned in the OpenAPI description
-    for code in ERROR_CODES.keys():
-        assert f"`{code}`" in openapi_text, f"Error code {code} not documented in OpenAPI"
+    # Verify the documented code-to-status mapping, not merely code names.
+    import ast
+    import re
+
+    documented = {
+        code: int(status)
+        for code, status in re.findall(r"^-?\s*- `([A-Z_]+)` \((\d+)\):", openapi_text, re.M)
+    }
+    for code, status in ERROR_CODES.items():
+        assert documented.get(code) == status, f"Wrong or absent documented status for {code}"
+
+    # A new literal ApiError call must not silently bypass the registry.
+    source_root = openapi_path.parent.parent / "src" / "litfoundry"
+    for path in source_root.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id != "ApiError":
+                continue
+            keywords = {kw.arg: kw.value for kw in node.keywords}
+            code_node = node.args[0] if node.args else keywords.get("code")
+            status_node = node.args[1] if len(node.args) > 1 else keywords.get("status")
+            if isinstance(code_node, ast.Constant) and isinstance(status_node, ast.Constant):
+                assert ERROR_CODES.get(code_node.value) == status_node.value, (
+                    f"Unregistered error mapping at {path}:{node.lineno}"
+                )
 
 
 def test_openapi_is_valid_yaml():

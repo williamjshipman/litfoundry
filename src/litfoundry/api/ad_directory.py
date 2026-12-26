@@ -384,7 +384,10 @@ def resolve_ad_user():
     if not data or "identifier" not in data:
         raise ApiError("VALIDATION_ERROR", 400, "identifier required")
 
-    identifier = data.get("identifier", "").strip()
+    raw_identifier = data.get("identifier")
+    if not isinstance(raw_identifier, str):
+        raise ApiError("VALIDATION_ERROR", 400, "Invalid directory identifier")
+    identifier = raw_identifier.strip()
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
@@ -395,6 +398,10 @@ def resolve_ad_user():
 
         if not config.service_account_username or not config.service_account_password_encrypted:
             raise ApiError("VALIDATION_ERROR", 400, "Service account not configured")
+
+        search_filter = ActiveDirectoryProvider.build_search_filter(identifier, config)
+        if search_filter is None:
+            raise ApiError("VALIDATION_ERROR", 400, "Invalid directory identifier")
 
         # Decrypt service account password
         service_account_password = decrypt_secret(config.service_account_password_encrypted)
@@ -410,14 +417,6 @@ def resolve_ad_user():
                 else None,
                 connection_timeout=config.connection_timeout_seconds,
                 read_timeout=config.read_timeout_seconds,
-            )
-
-            # Escape the identifier
-            escaped_identifier = DirectoryClient.escape_filter_value(identifier)
-
-            # Search for user by sAMAccountName or UPN
-            search_filter = (
-                f"(|(sAMAccountName={escaped_identifier})(userPrincipalName={escaped_identifier}))"
             )
 
             result = client.connect_and_search(

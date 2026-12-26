@@ -1,8 +1,9 @@
 """Flask application factory."""
 
-from flask import Flask
+from flask import Flask, request
 from flask_alembic import Alembic
 from flask_jwt_extended import JWTManager
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from litfoundry import __description__, __tagline__, __title__, __version__
 
@@ -22,7 +23,8 @@ def create_app(config: dict | None = None) -> Flask:
         app.config.update(config)
 
     # Set request size limits (default 16MB for JSON, 512MB for uploads)
-    app.config.setdefault("MAX_CONTENT_LENGTH", 512 * 1024 * 1024)  # 512MB for uploads
+    if app.config["MAX_CONTENT_LENGTH"] is None:
+        app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # 512MB for uploads
     app.config.setdefault("JSON_PAYLOAD_MAX_SIZE", 16 * 1024 * 1024)  # 16MB for JSON
 
     # Configure the catalogue without implicitly initializing it.
@@ -167,5 +169,25 @@ def create_app(config: dict | None = None) -> Flask:
     from litfoundry.api.security import setup_security_middleware
 
     setup_security_middleware(app)
+
+    @app.before_request
+    def enforce_request_size() -> None:
+        """Enforce the smaller JSON limit before any handler parses its body."""
+        limit = request.max_content_length
+        if request.is_json:
+            json_limit = app.config["JSON_PAYLOAD_MAX_SIZE"]
+            limit = json_limit if limit is None else min(limit, json_limit)
+            request.max_content_length = limit
+        if limit is not None and request.content_length is not None:
+            if request.content_length > limit:
+                raise RequestEntityTooLarge()
+        elif request.is_json and limit is not None and request.environ.get("wsgi.input_terminated"):
+            # For terminated streams without Content-Length, a LimitedStream
+            # can return a truncated but valid JSON prefix. Read at most one
+            # extra byte, cache the body for the handler, and reject overflow.
+            request.max_content_length = limit + 1
+            if len(request.get_data(cache=True)) > limit:
+                raise RequestEntityTooLarge()
+            request.max_content_length = limit
 
     return app

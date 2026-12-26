@@ -14,6 +14,8 @@ BINARY_SID = b"\x01\x04\x00\x00\x00\x00\x00\x05" + b"".join(
 )
 CONFIG = {
     "domain_name": "example.test",
+    "netbios_name": "EXAMPLE",
+    "upn_suffixes": ["example.test", "alternate.test"],
     "domain_controllers": ["dc1.example.test", "dc2.example.test"],
     "base_dn": "DC=example,DC=test",
     "tls_mode": "ldaps",
@@ -177,3 +179,93 @@ def test_ad_stale_test_and_failed_retest_cannot_enable(
     assert client.post(PATH + "/test", headers=headers(client)).status_code == 400
     assert client.get(PATH).json["last_test_passed_revision"] is None
     assert client.put(PATH, json={"enabled": True}, headers=headers(client)).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"),
+    [
+        ("eXaMpLe\\JaNe", "(sAMAccountName=JaNe)"),
+        ("JaNe", "(sAMAccountName=JaNe)"),
+        ("Jane@ALTERNATE.TEST", "(userPrincipalName=Jane@ALTERNATE.TEST)"),
+    ],
+)
+def test_ad_identifier_resolves_and_signs_in_with_exact_filter(
+    app, client, admin_user_local, ldap, identifier, expected
+):
+    """The real routes use the correct filter for each permitted identifier form."""
+    calls, _ = ldap
+    assert client.put(PATH, json=CONFIG, headers=headers(client)).status_code == 200
+    assert client.post(PATH + "/test", headers=headers(client)).status_code == 200
+    assert client.put(PATH, json={"enabled": True}, headers=headers(client)).status_code == 200
+    found = client.post(
+        PATH + "/resolve-user", json={"identifier": identifier}, headers=headers(client)
+    )
+    assert found.status_code == 200, found.json
+    assert calls[-1][2]["search_filter"] == expected
+    created = client.post(
+        "/api/v1/admin/users",
+        json={
+            "account_type": "active_directory",
+            "sid": found.json["objectSid"],
+            "samaccountname": found.json["sAMAccountName"],
+            "upn": found.json["userPrincipalName"],
+        },
+        headers=headers(client),
+    )
+    assert created.status_code == 201, created.json
+    ad = app.test_client()
+    response = ad.post(
+        "/api/v1/auth/login",
+        json={"provider": "active_directory", "username": identifier, "password": "directory-pass"},
+    )
+    assert response.status_code == 200, response.json
+    assert calls[-1][2]["search_filter"] == expected
+    assert ad.get("/api/v1/auth/me").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "OTHER\\jane",
+        "jane@wrong.test",
+        "EXAMPLE\\ADMIN",
+        "Admin@EXAMPLE.TEST",
+        "EXAMPLE\\",
+        "\\jane",
+        "EXAMPLE\\jane@EXAMPLE.TEST",
+        "jane@",
+        "jane@@example.test",
+        "EXAMPLE\\EXAMPLE\\jane",
+    ],
+)
+def test_invalid_ad_identifiers_never_contact_directory(
+    app, client, admin_user_local, ldap, identifier
+):
+    """Malformed, wrong-domain and reserved admin forms fail before LDAP I/O."""
+    calls, _ = ldap
+    assert client.put(PATH, json=CONFIG, headers=headers(client)).status_code == 200
+    assert client.post(PATH + "/test", headers=headers(client)).status_code == 200
+    assert client.put(PATH, json={"enabled": True}, headers=headers(client)).status_code == 200
+    calls.clear()
+    response = client.post(
+        PATH + "/resolve-user", json={"identifier": identifier}, headers=headers(client)
+    )
+    assert response.status_code == 400, response.json
+    response = app.test_client().post(
+        "/api/v1/auth/login",
+        json={"provider": "active_directory", "username": identifier, "password": "directory-pass"},
+    )
+    assert response.status_code == 403, response.json
+    assert calls == []
+
+
+def test_ad_domain_account_filter_escapes_only_account(app, client, admin_user_local, ldap):
+    """LDAP metacharacters are escaped in the account portion, never interpolated."""
+    calls, _ = ldap
+    assert client.put(PATH, json=CONFIG, headers=headers(client)).status_code == 200
+    malicious = r"EXAMPLE\jane*)(objectClass=*"
+    response = client.post(
+        PATH + "/resolve-user", json={"identifier": malicious}, headers=headers(client)
+    )
+    assert response.status_code == 200, response.json  # synthetic LDAP response
+    assert calls[-1][2]["search_filter"] == r"(sAMAccountName=jane\2a\29\28objectClass=\2a)"

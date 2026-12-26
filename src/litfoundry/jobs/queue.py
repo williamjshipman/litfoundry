@@ -325,8 +325,8 @@ class JobQueue:
     def claim(self) -> Optional[Job]:
         """Claim the next available job.
 
-        Uses atomic UPDATE ... SELECT to claim a single job.
-        This is safe under SQLite's database-level write lock.
+        Reclaims leases and selects the highest-priority eligible job while
+        holding SQLite's database-level write lock.
         Respects global and per-user concurrency limits.
 
         Returns:
@@ -336,7 +336,8 @@ class JobQueue:
         now = datetime.now(timezone.utc)
 
         with self.catalog_engine.begin() as conn:
-            # First, reclaim expired leases
+            # First, reclaim expired leases. These UPDATEs acquire SQLite's
+            # write lock, serializing the capacity checks and claim below.
             self._reclaim_expired_leases(conn, now)
 
             # Check global concurrency limit before attempting claim
@@ -346,13 +347,19 @@ class JobQueue:
             if int(result.scalar_one()) >= MAX_RUNNING_JOBS_GLOBAL:
                 return None
 
-            # Find the next queued job (but don't claim yet if user limit would be exceeded)
+            # Only rank jobs whose requesters have capacity. Saturated users
+            # keep their jobs queued without blocking other requesters.
             result = conn.execute(
                 text(
                     """
-                    SELECT id, user_id FROM jobs
+                    SELECT id FROM jobs
                     WHERE status = :queued_status
                         AND not_before <= :now
+                        AND (
+                            SELECT COUNT(*) FROM jobs AS active
+                            WHERE active.user_id = jobs.user_id
+                                AND active.status IN ('running','cancelling')
+                        ) < :per_user_limit
                         AND (project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
                             WHERE id = jobs.project_id AND state_code = 'ready'))
                         AND NOT EXISTS (
@@ -382,24 +389,14 @@ class JobQueue:
                 {
                     "queued_status": JobStatus.QUEUED.value,
                     "now": now,
+                    "per_user_limit": MAX_RUNNING_JOBS_PER_USER,
                 },
             )
             next_job_row = result.fetchone()
             if not next_job_row:
                 return None
 
-            job_id, user_id = next_job_row
-
-            # Check per-user concurrency limit
-            result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id "
-                    "AND status IN ('running','cancelling')"
-                ),
-                {"user_id": user_id},
-            )
-            if int(result.scalar_one()) >= MAX_RUNNING_JOBS_PER_USER:
-                return None
+            job_id = next_job_row[0]
 
             # Atomic claim: update the job with our lease
             result = conn.execute(

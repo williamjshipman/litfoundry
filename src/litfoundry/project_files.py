@@ -3,6 +3,7 @@
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import BinaryIO, Optional
 
@@ -215,13 +216,21 @@ class StagedProvisioning:
         if final_path.exists():
             raise IOError(f"Final folder already exists: {final_path}")
 
-        try:
-            # os.replace() is atomic on Windows and Unix
-            os.replace(staging_path, final_path)
-        except Exception as e:
-            raise IOError(f"Failed to rename staging folder: {e}")
-
-        return final_path
+        # Windows can briefly deny rename of a newly created database directory
+        # even after our SQLite handles close. Retry only known sharing/access
+        # violations, for a bounded time, and never overwrite a collision.
+        delays = (0.05, 0.1, 0.2, 0.4)
+        for attempt in range(len(delays) + 1):
+            if final_path.exists() or final_path.is_symlink():
+                raise IOError(f"Final folder already exists: {final_path}")
+            try:
+                os.replace(staging_path, final_path)
+                return final_path
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == len(delays):
+                    raise IOError(f"Failed to rename staging folder: {exc}") from exc
+                time.sleep(delays[attempt])
+        raise AssertionError("Unreachable staging rename state")
 
     @staticmethod
     def cleanup_staging_folder(data_root: Path, project_id: str) -> None:

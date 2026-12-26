@@ -121,3 +121,77 @@ def test_unknown_api_path_returns_json_404(client):
     data = response.get_json()
     assert data["code"] == "NOT_FOUND"
     assert "request_id" in data
+
+
+def test_json_request_limit_before_auth_handler(app, client):
+    """Declared oversized JSON cannot reach login/bootstrap or create state."""
+    app.config["JSON_PAYLOAD_MAX_SIZE"] = 64
+    app.config["MAX_CONTENT_LENGTH"] = 1024
+    for mime in ("application/json", "application/vnd.litfoundry+json"):
+        response = client.post(
+            "/api/v1/setup/admin",
+            data=b'{"password":"' + b"x" * 100 + b'"}',
+            content_type=mime,
+            headers={"Origin": "http://localhost"},
+        )
+        assert response.status_code == 413
+        assert response.json["code"] == "PAYLOAD_TOO_LARGE"
+        assert response.json["request_id"] == response.headers["X-Request-ID"]
+    assert client.get("/api/v1/setup/status").json["setup_required"]
+
+
+def test_json_stream_limit_accepts_boundary_and_rejects_truncated_prefix(app, client):
+    """A lengthless terminated stream cannot hide bytes after valid JSON."""
+    import io
+
+    from flask import request
+
+    payload = b'{"value":1}'
+    app.config["JSON_PAYLOAD_MAX_SIZE"] = len(payload)
+    app.config["MAX_CONTENT_LENGTH"] = 1024
+
+    @app.post("/api/v1/test-json-stream")
+    def stream_endpoint():
+        return request.get_json()
+
+    for suffix, expected in ((b"", 200), (b" ", 413), (b"not-json", 413)):
+        response = client.post(
+            "/api/v1/test-json-stream",
+            input_stream=io.BytesIO(payload + suffix),
+            content_type="application/json",
+            headers={"Origin": "http://localhost"},
+            environ_overrides={"CONTENT_LENGTH": None, "wsgi.input_terminated": True},
+        )
+        assert response.status_code == expected, response.json
+        if expected == 200:
+            assert response.json == {"value": 1}
+        else:
+            assert response.json["code"] == "PAYLOAD_TOO_LARGE"
+            assert response.json["request_id"] == response.headers["X-Request-ID"]
+
+
+def test_multipart_keeps_separate_upload_limit(app, client):
+    """Multipart bodies can exceed JSON limit but not overall upload cap."""
+    import io
+
+    from flask import request
+
+    assert app.config["MAX_CONTENT_LENGTH"] == 512 * 1024 * 1024
+    app.config["JSON_PAYLOAD_MAX_SIZE"] = 16
+    app.config["MAX_CONTENT_LENGTH"] = 1024
+
+    @app.post("/api/v1/test-upload-limit")
+    def upload_endpoint():
+        return {"length": len(request.files["file"].read())}
+
+    for length, expected in ((64, 200), (1024, 413)):
+        response = client.post(
+            "/api/v1/test-upload-limit",
+            data={"file": (io.BytesIO(b"x" * length), "test.bin")},
+            headers={"Origin": "http://localhost"},
+        )
+        assert response.status_code == expected
+        if expected == 200:
+            assert response.json == {"length": length}
+        else:
+            assert response.json["code"] == "PAYLOAD_TOO_LARGE"
