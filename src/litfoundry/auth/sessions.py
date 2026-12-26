@@ -5,11 +5,132 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
-from flask_jwt_extended import create_access_token, create_refresh_token
-from sqlalchemy import text
+from flask import current_app, g, request
+from flask_jwt_extended import JWTManager, create_access_token, create_refresh_token
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, scoped_session
 
+from litfoundry.api.errors import ApiError, handle_api_error
 from litfoundry.catalog import AuthSettings, DirectoryConfig, RefreshToken, User
+
+
+def _session_error() -> ApiError:
+    return ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session")
+
+
+def _password_change_required() -> ApiError:
+    return ApiError(
+        code="FORBIDDEN",
+        status=403,
+        message="Password change required",
+        details={"detail": "PASSWORD_CHANGE_REQUIRED"},
+    )
+
+
+def _account_matches(
+    user: User | None, settings: AuthSettings | None, claims: dict[str, Any]
+) -> bool:
+    return (
+        user is not None
+        and user.active
+        and settings is not None
+        and claims.get("sv") == user.session_version
+        and claims.get("ar") == settings.revision
+        and claims.get("provider") == user.account_type
+    )
+
+
+def _directory_matches(config: DirectoryConfig | None, claims: dict[str, Any]) -> bool:
+    return (
+        config is not None
+        and config.enabled
+        and claims.get("directory_revision") == config.directory_revision
+    )
+
+
+def _directory_grace_valid(config: DirectoryConfig, now: datetime) -> bool:
+    last_success = config.last_directory_success_at
+    if last_success is None:
+        return False
+    if last_success.tzinfo is None:
+        last_success = last_success.replace(tzinfo=timezone.utc)
+    return now - last_success <= timedelta(minutes=config.grace_period_minutes)
+
+
+def configure_session_validation(jwt: JWTManager) -> None:
+    """Revalidate every verified access JWT before any protected handler runs.
+
+    Refresh tokens deliberately bypass this hook: rotation must inspect even
+    already-consumed tokens under its own write transaction to detect replay.
+    """
+
+    @jwt.token_verification_loader
+    def verify_current_session(_header: dict, claims: dict) -> bool:
+        if claims.get("type") == "refresh":
+            return True
+        # Use a separate read session, not the handler's mutable transaction.
+        # Failure to open the catalogue propagates its maintenance error.
+        with current_app.config["DB_SESSION_FACTORY"].session_factory() as session:
+            user_id = claims.get("sub")
+            family_id = claims.get("family_id")
+            if not isinstance(user_id, str) or not isinstance(family_id, str):
+                raise _session_error()
+            user = session.get(User, user_id)
+            settings = session.get(AuthSettings, 1)
+            if user is None or not _account_matches(user, settings, claims):
+                raise _session_error()
+            if user.account_type == "active_directory":
+                config = session.get(DirectoryConfig, 1)
+                if config is None or not _directory_matches(config, claims):
+                    raise _session_error()
+                if request.method not in ("GET", "HEAD", "OPTIONS") and not _directory_grace_valid(
+                    config, datetime.now(timezone.utc)
+                ):
+                    raise _session_error()
+            live_token = session.scalar(
+                select(RefreshToken.jti)
+                .where(
+                    RefreshToken.user_id == user_id,
+                    RefreshToken.family_id == family_id,
+                    RefreshToken.revoked_at.is_(None),
+                    RefreshToken.replaced_by.is_(None),
+                )
+                .limit(1)
+            )
+            if live_token is None:
+                raise _session_error()
+            g.session_verified = True
+            if user.must_change_password and request.endpoint not in {
+                "auth.get_me",
+                "auth.change_password",
+                "auth.logout",
+            }:
+                raise _password_change_required()
+        return True
+
+    @jwt.unauthorized_loader
+    def missing_token(reason: str):
+        if "csrf" in reason.lower():
+            return handle_api_error(
+                ApiError(code="FORBIDDEN", status=403, message="CSRF verification failed")
+            )
+        return handle_api_error(_session_error())
+
+    @jwt.invalid_token_loader
+    def invalid_token(_reason: str):
+        return handle_api_error(_session_error())
+
+    @jwt.expired_token_loader
+    def expired_token(_header: dict, _claims: dict):
+        return handle_api_error(_session_error())
+
+    @jwt.revoked_token_loader
+    def revoked_token(_header: dict, _claims: dict):
+        return handle_api_error(_session_error())
+
+    @jwt.token_verification_failed_loader
+    def invalid_claims(_header: dict, _claims: dict):
+        return handle_api_error(_session_error())
 
 
 def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> AuthSettings:
@@ -161,28 +282,18 @@ def rotate_refresh_token(
 
     user = session.get(User, user_id)
     settings = session.get(AuthSettings, 1)
-    if (
-        user is None
-        or not user.active
-        or settings is None
-        or claims.get("sv") != user.session_version
-        or claims.get("ar") != settings.revision
-        or claims.get("provider") != user.account_type
-    ):
+    if user is None or settings is None or not _account_matches(user, settings, claims):
         _revoke_family(session, family_id, user_id, now)
         raise ValueError("Session no longer valid")
+    if user.must_change_password:
+        raise _password_change_required()
 
     if user.account_type == "active_directory":
         config = session.get(DirectoryConfig, 1)
-        last_success = config.last_directory_success_at if config else None
-        if last_success is not None and last_success.tzinfo is None:
-            last_success = last_success.replace(tzinfo=timezone.utc)
         if (
             config is None
-            or not config.enabled
-            or claims.get("directory_revision") != config.directory_revision
-            or last_success is None
-            or now - last_success > timedelta(minutes=config.grace_period_minutes)
+            or not _directory_matches(config, claims)
+            or not _directory_grace_valid(config, now)
         ):
             _revoke_family(session, family_id, user_id, now)
             raise ValueError("Directory session no longer valid")

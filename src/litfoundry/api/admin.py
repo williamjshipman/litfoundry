@@ -9,31 +9,27 @@ from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from sqlalchemy.orm import scoped_session
 
-from litfoundry.api.errors import ApiError
+from litfoundry.api.errors import ApiError, get_or_create_request_id
+from litfoundry.api.middleware import mutating_route
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
-from litfoundry.catalog import AuditEvent, User
+from litfoundry.catalog import AuditEvent, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
 
 bp = Blueprint("admin", __name__, url_prefix="/api/v1/admin")
 
 
 def require_admin():
-    """Verify that the current user is an admin. Raise 403 if not."""
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
+    """Revalidate the session, then require the persisted active admin role."""
+    verify_jwt_in_request()
+    user_id = get_jwt_identity()
 
-        db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
-        try:
-            user = db_session.query(User).filter_by(id=user_id).first()
-            if not user or user.role != "admin" or not user.active:
-                raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
-        finally:
-            db_session.remove()
-    except Exception as e:
-        if isinstance(e, ApiError):
-            raise
-        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        user = db_session.query(User).filter_by(id=user_id).first()
+        if not user or user.role != "admin" or not user.active:
+            raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
+    finally:
+        db_session.remove()
 
 
 def log_audit_event(
@@ -48,13 +44,11 @@ def log_audit_event(
     # Use a distinct session so auditing cannot close the caller's transaction.
     db_session = current_app.config["DB_SESSION_FACTORY"].session_factory()
     try:
-        try:
-            verify_jwt_in_request()
-            actor_user_id = get_jwt_identity()
-        except BaseException:
-            actor_user_id = None
+        # Admin handlers have already verified the request. Revalidating after a
+        # mutation that intentionally changes session revisions can lose the actor.
+        actor_user_id = get_jwt_identity()
 
-        request_id = request.headers.get("X-Request-ID", str(uuid4()))
+        request_id = get_or_create_request_id()
         ip_address = request.remote_addr or "unknown"
 
         event = AuditEvent(
@@ -119,6 +113,7 @@ def get_auth_settings():
 
 
 @bp.route("/auth-settings", methods=["PUT"])
+@mutating_route(admin_only=True)
 def update_auth_settings():
     """Update authentication settings.
 
@@ -238,6 +233,7 @@ def list_users():
 
 
 @bp.route("/users", methods=["POST"])
+@mutating_route(admin_only=True)
 def create_user():
     """Create a new user (local or Active Directory).
 
@@ -492,6 +488,7 @@ def create_user():
 
 
 @bp.route("/users/<user_id>", methods=["PATCH"])
+@mutating_route(admin_only=True)
 def update_user(user_id):
     """Update a user's properties or rebind AD identity.
 
@@ -648,7 +645,18 @@ def update_user(user_id):
 
         # Update fields
         if "active" in data:
-            user.active = bool(data["active"])
+            if not isinstance(data["active"], bool):
+                raise ApiError(
+                    code="VALIDATION_ERROR", status=400, message="active must be boolean"
+                )
+            if user.active and not data["active"]:
+                # A later re-enable must not revive sessions that were ended by disabling.
+                # Revoke families and increment the version in the same transaction.
+                user.session_version += 1
+                db_session.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update(
+                    {"revoked_at": datetime.now(timezone.utc)}, synchronize_session=False
+                )
+            user.active = data["active"]
 
         if "role" in data:
             role = data["role"].lower()
@@ -706,6 +714,7 @@ def update_user(user_id):
 
 
 @bp.route("/users/<user_id>/reset-password", methods=["POST"])
+@mutating_route(admin_only=True)
 def reset_user_password(user_id):
     """Reset a user's password and revoke their sessions.
 
@@ -793,6 +802,7 @@ def reset_user_password(user_id):
 
 
 @bp.route("/users/<user_id>/revoke-sessions", methods=["POST"])
+@mutating_route(admin_only=True)
 def revoke_user_sessions_endpoint(user_id):
     """Revoke all sessions for a user (force logout).
 
@@ -960,8 +970,7 @@ def logs():
     - filtered: Number of entries matching filters
 
     """
-    # TODO: Once m1-local-identity lands, require admin authorization here
-    # For now, stub the admin check - requests from localhost are allowed for testing
+    require_admin()
 
     try:
         # Get query parameters

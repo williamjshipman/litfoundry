@@ -98,6 +98,12 @@ export class ApiClient {
       (response) => response,
       async (error) => {
         const config = error.config;
+        if (!config?._skipAuthRefresh && error.response?.status === 403 &&
+            error.response?.data?.details?.detail === 'PASSWORD_CHANGE_REQUIRED' &&
+            window.location.pathname !== '/password-change') {
+          window.location.href = '/password-change';
+          throw this.parseError(error);
+        }
         if (error.response?.status === 401 && config && !config._skipAuthRefresh) {
           if (config._retried) {
             this.redirectToSignIn();

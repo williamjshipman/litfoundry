@@ -31,6 +31,8 @@ def ready():
     """
     # Require admin authorization
     from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+    from flask_jwt_extended.exceptions import NoAuthorizationError
+    from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.orm import scoped_session
 
     from litfoundry.api.errors import ApiError
@@ -47,9 +49,13 @@ def ready():
                 raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
         finally:
             db_session.remove()
-    except Exception:
-        # Without a successful catalogue lookup, admin status is unverified.
-        # Do not disclose internal readiness details in that case.
+    except ApiError as error:
+        # Preserve a stale-token 401 but don't disclose diagnostics without a
+        # successful catalogue lookup establishing administrator status.
+        if error.status != 503:
+            raise
+        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required") from None
+    except (NoAuthorizationError, SQLAlchemyError):
         raise ApiError(code="FORBIDDEN", status=403, message="Admin access required") from None
 
     try:

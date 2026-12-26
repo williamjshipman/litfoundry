@@ -38,6 +38,7 @@ class TestOfflineOperation:
         client = app.test_client()
 
         # Should be able to query logs without network
+        login_test_admin(app, client)
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
         data = response.get_json()
@@ -68,6 +69,7 @@ class TestOfflineOperation:
         assert response.status_code == 200
 
         # Admin blueprint
+        login_test_admin(app, client)
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
 
@@ -187,6 +189,7 @@ class TestNetworkResilience:
         client = app.test_client()
 
         # Logs endpoint should work completely offline
+        login_test_admin(app, client)
         response = client.get("/api/v1/admin/logs")
         assert response.status_code == 200
         data = response.get_json()

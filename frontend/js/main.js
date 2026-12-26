@@ -9,6 +9,7 @@ import { Router } from '/frontend/js/router.js';
 import { apiClient } from '/frontend/js/api-client.js';
 import HomePage from '/frontend/js/pages/home-page.js';
 import SignInPage from '/frontend/js/pages/sign-in-page.js';
+import PasswordChangePage from '/frontend/js/pages/password-change-page.js';
 import NewProjectPage from '/frontend/js/pages/new-project-page.js';
 import AboutPage from '/frontend/js/pages/about-page.js';
 import { ProjectWorkspacePage } from '/frontend/js/pages/project-workspace-page.js';
@@ -38,6 +39,8 @@ const RouterComponent = defineComponent({
         component = AboutPage;
       } else if (path === '/sign-in') {
         component = SignInPage;
+      } else if (path === '/password-change') {
+        component = PasswordChangePage;
       } else if (path === '/projects/new') {
         component = NewProjectPage;
       } else if (path.startsWith('/projects/')) {

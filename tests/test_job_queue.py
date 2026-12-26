@@ -2,8 +2,10 @@
 
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -14,7 +16,9 @@ from litfoundry.jobs import (
     JobCancelled,
     JobContext,
     JobQueue,
+    JobResult,
     JobStatus,
+    RetryableError,
 )
 
 
@@ -349,6 +353,7 @@ class TestJobQueueCancellation:
         assert success is True
         job = queue.get_job(job_id)
         assert job.status == JobStatus.CANCELLED
+        assert job.completed_at is not None
 
     def test_cancel_running_job_moves_to_cancelling(self, queue, setup_users):
         """Test cancelling a running job moves it to cancelling."""
@@ -402,3 +407,115 @@ class TestJobQueueCancellation:
                 ctx.checkpoint()
 
             session.close()
+
+    @pytest.mark.parametrize("outcome", ["completed", "partial", "failed", "retryable"])
+    def test_cancel_after_last_checkpoint(self, queue, setup_users, tmp_path, outcome):
+        """Final outcomes must settle a concurrent cancellation even without another checkpoint."""
+        checkpoint_done = Event()
+        cancel_done = Event()
+
+        def handler(ctx):
+            ctx.checkpoint()
+            checkpoint_done.set()
+            assert cancel_done.wait(10)
+            if outcome == "retryable":
+                raise RetryableError("temporary")
+            return JobResult(status=JobStatus(outcome))
+
+        queue.register_handler("test", handler)
+        job_id = queue.enqueue("test", setup_users)
+        claimed = queue.claim()
+        assert claimed is not None
+
+        canceller = JobQueue(queue.catalog_engine)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(queue.execute_job, claimed, tmp_path)
+            try:
+                assert checkpoint_done.wait(10)
+                assert canceller.cancel_job(job_id)
+                assert queue.get_job(job_id).status == JobStatus.CANCELLING
+            finally:
+                cancel_done.set()
+            future.result(timeout=10)
+
+        result = queue.get_job(job_id)
+        assert result.status == JobStatus.CANCELLED
+        assert result.completed_at is not None
+        assert result.lease_owner is None
+        assert result.lease_expires_at is None
+        assert result.attempt == claimed.attempt
+        # It cannot be restarted or have the terminal state overwritten.
+        assert canceller.claim() is None
+        queue.mark_completed(job_id)
+        assert queue.get_job(job_id).status == JobStatus.CANCELLED
+
+    def test_expired_cancelling_lease_is_terminal_not_retried(self, queue, setup_users, engine):
+        """A worker crash after cancellation settles the job without a retry."""
+        job_id = queue.enqueue("test", setup_users, max_attempts=3)
+        claimed = queue.claim()
+        assert claimed is not None
+        assert queue.cancel_job(job_id)
+        other = JobQueue(engine)
+        assert other.claim() is None
+        assert queue.get_job(job_id).status == JobStatus.CANCELLING
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE jobs SET lease_expires_at=:expires WHERE id=:id"),
+                {"expires": datetime.now(timezone.utc) - timedelta(seconds=1), "id": job_id},
+            )
+        assert other.claim() is None
+        job = queue.get_job(job_id)
+        assert job.status == JobStatus.CANCELLED
+        assert job.attempt == claimed.attempt
+        assert job.completed_at is not None
+        assert job.lease_owner is None and job.lease_expires_at is None
+
+    def test_stale_worker_cannot_overwrite_reclaimed_job(self, queue, setup_users, engine):
+        """Once reclaimed, only the current worker may settle the job."""
+        job_id = queue.enqueue("test", setup_users)
+        original = queue.claim()
+        assert original is not None
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE jobs SET lease_expires_at=:expires WHERE id=:id"),
+                {"expires": datetime.now(timezone.utc) - timedelta(seconds=1), "id": job_id},
+            )
+        other = JobQueue(engine)
+        reclaimed = other.claim()
+        assert reclaimed is not None and reclaimed.id == job_id
+        queue.mark_completed(job_id)
+        queue.mark_failed(job_id, "JOB_FAILED", "old worker")
+        queue.mark_partial(job_id)
+        queue.mark_cancelled(job_id)
+        assert other.get_job(job_id).status == JobStatus.RUNNING
+        assert other.get_job(job_id).lease_owner == other.worker_id
+        other.mark_completed(job_id)
+        assert other.get_job(job_id).status == JobStatus.COMPLETED
+        assert not queue.cancel_job(job_id)
+
+    def test_live_cancelling_worker_renews_lease_until_settled(
+        self, queue, setup_users, engine, tmp_path, monkeypatch
+    ):
+        """A live worker retains its lease and capacity until cancellation is settled."""
+        from litfoundry.jobs.worker import Worker
+
+        monkeypatch.setattr("litfoundry.jobs.queue.MAX_RUNNING_JOBS_PER_USER", 1)
+        job_id = queue.enqueue("test", setup_users)
+        claimed = queue.claim()
+        assert claimed is not None
+        assert queue.cancel_job(job_id)
+        second_job = queue.enqueue("test", setup_users)
+        other = JobQueue(engine)
+        assert other.claim() is None
+        assert queue.get_running_jobs_count(setup_users) == 1
+        time.sleep(0.02)
+        worker = Worker(engine, tmp_path, worker_id=queue.worker_id)
+        worker._renew_all_leases()
+        cancelling = queue.get_job(job_id)
+        assert cancelling.lease_expires_at > claimed.lease_expires_at
+        health = queue.get_queue_health()
+        assert health["running_count"] == 1
+        assert health["worker_heartbeats"][0]["status"] == "active"
+        queue.mark_cancelled(job_id)
+        next_job = other.claim()
+        assert next_job is not None and next_job.id == second_job

@@ -9,7 +9,6 @@ Implements:
 - Exempt operational writes (sign-in, tokens, audit, etc.)
 """
 
-import json
 import logging
 import time
 from contextlib import contextmanager
@@ -18,7 +17,7 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -26,7 +25,6 @@ logger = logging.getLogger(__name__)
 # Barrier and lease constants
 BARRIER_DRAIN_TIMEOUT_SECONDS = 120  # Max time to wait for active writers to drain
 BARRIER_WAIT_TIMEOUT_SECONDS = 2  # Max time interactive writes wait for barrier
-BARRIER_CACHE_TTL = 0.25  # 250ms cache for barrier state
 
 
 class BarrierFrozen(Exception):  # noqa: N818 (preserve exception API)
@@ -76,101 +74,70 @@ class WriteCoordinator:
 
         """
         self.catalog_engine = catalog_engine
-        self._barrier_cache: Dict[str, Dict[str, Any]] = {}
-        self._barrier_cache_time = 0.0
+
+    def _read_barrier_state(self, conn: Connection) -> Dict[str, Any]:
+        """Read committed barrier state, ignoring expired maintenance leases."""
+        row = conn.execute(
+            text("""
+                SELECT state, owner, fencing_token, expires_at,
+                       julianday(expires_at) > julianday(:now)
+                FROM system_leases WHERE lease_key = 'write-barrier'
+            """),
+            {"now": datetime.now(timezone.utc)},
+        ).fetchone()
+        if row and row[1] and row[4]:
+            return {
+                "state": row[0] or BarrierState.RELEASED,
+                "owner": row[1],
+                "fencing_token": row[2],
+                "expires_at": row[3],
+            }
+        return {
+            "state": BarrierState.RELEASED,
+            "owner": None,
+            "fencing_token": 0,
+            "expires_at": None,
+        }
 
     def _get_barrier_state(self) -> Dict[str, Any]:
-        """Get current barrier state with caching.
-
-        Returns:
-            Dict with keys: state, owner, fencing_token, expires_at
-
-        """
-        now = time.time()
-        if now - self._barrier_cache_time < BARRIER_CACHE_TTL:
-            return self._barrier_cache.get(
-                "state",
-                {
-                    "state": BarrierState.RELEASED,
-                    "owner": None,
-                    "fencing_token": 0,
-                    "expires_at": None,
-                },
-            )
-
+        """Read barrier state without caching stale cross-process decisions."""
         with self.catalog_engine.connect() as conn:
-            result = conn.execute(
-                text("""
-                    SELECT state, owner, fencing_token, expires_at
-                    FROM system_leases
-                    WHERE name = 'write-barrier'
-                """)
-            )
-            row = result.fetchone()
-
-            if row:
-                state_dict = {
-                    "state": row[0],
-                    "owner": row[1],
-                    "fencing_token": row[2],
-                    "expires_at": row[3],
-                }
-            else:
-                state_dict = {
-                    "state": BarrierState.RELEASED,
-                    "owner": None,
-                    "fencing_token": 0,
-                    "expires_at": None,
-                }
-
-        self._barrier_cache = {"state": state_dict}
-        self._barrier_cache_time = now
-        return state_dict
+            return self._read_barrier_state(conn)
 
     @contextmanager
     def write_unit(
         self,
-        session: Session,
+        session: Optional[Session] = None,
         job_id: Optional[str] = None,
         project_id: Optional[str] = None,
         scope: Optional[str] = None,
         work_ids: Optional[List[str]] = None,
     ):
-        """Context manager for a write unit.
+        """Register an application-data write atomically against the barrier.
 
-        Registers as an active writer, checks barrier, and validates write scope conflicts.
-
-        Args:
-            session: SQLAlchemy session
-            job_id: Job ID (None for interactive writes)
-            project_id: Project ID
-            scope: Write scope (append, records, project) - None for interactive
-            work_ids: Work IDs if scope is records
-
-        Raises:
-            BarrierFrozen: If barrier is frozen and write times out
-
+        A catalogue-wide write has no project ID. Interactive writes wait
+        briefly for maintenance to finish; jobs wait at their checkpoints.
         """
         writer_id = str(uuid4())
-
-        # Register as active writer
-        self._register_active_writer(writer_id, job_id, project_id, scope, work_ids)
-
+        deadline = time.monotonic() + BARRIER_WAIT_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._register_active_writer(
+                    writer_id,
+                    job_id,
+                    project_id,
+                    scope,
+                    work_ids,
+                    require_ready=project_id is not None,
+                )
+                break
+            except BarrierFrozen:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         try:
-            # Check barrier (blocking or timeout)
-            self._check_barrier_for_write(timeout_seconds=BARRIER_WAIT_TIMEOUT_SECONDS)
-
-            # Check write scope conflicts
-            if project_id:
-                if scope == WriteScope.RECORDS and work_ids:
-                    self._check_record_locks(project_id, work_ids)
-                elif scope == WriteScope.PROJECT:
-                    self._check_project_busy(project_id)
-
             yield
-
         finally:
-            # Unregister active writer
             self._unregister_active_writer(writer_id)
 
     @contextmanager
@@ -193,41 +160,59 @@ class WriteCoordinator:
         project_id: Optional[str] = None,
         scope: Optional[str] = None,
         work_ids: Optional[List[str]] = None,
+        *,
+        require_ready: bool = False,
+        worker_id: Optional[str] = None,
     ) -> None:
-        """Register an active writer.
+        """Admit and register a writer under the same SQLite write lock.
 
-        Args:
-            writer_id: Writer registration ID
-            job_id: Job ID (None for interactive)
-            project_id: Project ID
-            scope: Write scope
-            work_ids: Work IDs if scope is records
-
+        The coordinator and barrier owner serialize admission with the
+        draining/frozen transition. A blocked writer never registers.
         """
+        scope = scope or WriteScope.PROJECT
+        if scope not in (WriteScope.APPEND, WriteScope.RECORDS, WriteScope.PROJECT):
+            raise ValueError("Invalid write scope")
         now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(seconds=600)  # 10 minute timeout
-
-        scope_json = None
-        if scope == WriteScope.RECORDS and work_ids:
-            scope_json = json.dumps({"scope": scope, "work_ids": work_ids})
-        elif scope in (WriteScope.APPEND, WriteScope.PROJECT):
-            scope_json = json.dumps({"scope": scope})
-
+        expires_at = now + timedelta(seconds=600)
         with self.catalog_engine.begin() as conn:
+            conn.execute(text("BEGIN IMMEDIATE"))
+            if self._read_barrier_state(conn)["state"] != BarrierState.RELEASED:
+                raise BarrierFrozen()
+            if project_id is not None and require_ready:
+                ready = conn.execute(
+                    text("SELECT 1 FROM project_directory WHERE id=:id AND state_code='ready'"),
+                    {"id": project_id},
+                ).scalar()
+                if not ready:
+                    raise RuntimeError("PROJECT_UNAVAILABLE")
+            if job_id is not None and worker_id is not None:
+                lease = conn.execute(
+                    text("""
+                        SELECT lease_expires_at FROM jobs WHERE id=:job_id
+                        AND project_id=:project_id AND status='running'
+                        AND lease_owner=:worker AND julianday(lease_expires_at)>julianday(:now)
+                    """),
+                    {"job_id": job_id, "project_id": project_id, "worker": worker_id, "now": now},
+                ).scalar()
+                if not lease:
+                    raise RuntimeError("JOB_LEASE_LOST")
+                expires_at = lease
+            if project_id is not None and job_id is None:
+                self._check_project_busy(project_id, conn)
+                if scope == WriteScope.RECORDS and work_ids:
+                    self._check_record_locks(project_id, work_ids, conn)
             conn.execute(
                 text("""
-                    INSERT INTO active_writers (
-                        id, job_id, project_id, scope_json, registered_at, expires_at
-                    ) VALUES (
-                        :id, :job_id, :project_id, :scope_json, :registered_at, :expires_at
-                    )
+                    INSERT INTO active_writers
+                        (id, job_id, project_id, scope, registered_at, lease_expires_at)
+                    VALUES (:id, :job_id, :project_id, :scope, :now, :expires_at)
                 """),
                 {
                     "id": writer_id,
                     "job_id": job_id,
                     "project_id": project_id,
-                    "scope_json": scope_json,
-                    "registered_at": now,
+                    "scope": scope,
+                    "now": now,
                     "expires_at": expires_at,
                 },
             )
@@ -248,112 +233,64 @@ class WriteCoordinator:
     def _check_barrier_for_write(
         self, timeout_seconds: float = BARRIER_WAIT_TIMEOUT_SECONDS
     ) -> None:
-        """Check barrier, waiting briefly if draining, failing if frozen.
-
-        Args:
-            timeout_seconds: Max seconds to wait for barrier to release
-
-        Raises:
-            BarrierFrozen: If barrier is frozen after timeout
-
-        """
-        barrier_state = self._get_barrier_state()
-
-        if barrier_state["state"] == BarrierState.RELEASED:
-            return  # No barrier
-
-        if barrier_state["state"] == BarrierState.DRAINING:
-            # Wait briefly for it to release or freeze
-            start = time.time()
-            while time.time() - start < timeout_seconds:
-                time.sleep(0.1)
-                barrier_state = self._get_barrier_state()
-                if barrier_state["state"] == BarrierState.RELEASED:
-                    return  # Barrier released
-
-        # Barrier is frozen or timeout reached
-        raise BarrierFrozen()
+        """Wait briefly for maintenance to release the barrier."""
+        deadline = time.monotonic() + timeout_seconds
+        while self._get_barrier_state()["state"] != BarrierState.RELEASED:
+            if time.monotonic() >= deadline:
+                raise BarrierFrozen()
+            time.sleep(0.05)
 
     def _wait_for_barrier(self) -> None:
-        """Wait for barrier to release (for jobs).
-
-        Jobs block indefinitely at checkpoints while barrier is raised.
-        """
-        barrier_state = self._get_barrier_state()
-
-        if barrier_state["state"] == BarrierState.RELEASED:
-            return  # No barrier
-
-        # Block until barrier is released
-        while True:
+        """Wait for a maintenance barrier to release."""
+        while self._get_barrier_state()["state"] != BarrierState.RELEASED:
             time.sleep(0.5)
-            barrier_state = self._get_barrier_state()
-            if barrier_state["state"] == BarrierState.RELEASED:
-                return
 
-    def _check_record_locks(self, project_id: str, work_ids: List[str]) -> None:
-        """Check if any work IDs are locked by running records jobs.
+    def _check_record_locks(
+        self, project_id: str, work_ids: List[str], conn: Optional[Connection] = None
+    ) -> None:
+        """Refuse edits to records locked by a running or cancelling job."""
+        if conn is None:
+            with self.catalog_engine.connect() as connection:
+                self._check_record_locks(project_id, work_ids, connection)
+            return
+        self._check_project_busy(project_id, conn)
+        if not work_ids:
+            return
+        placeholders = ",".join([f":work_id_{i}" for i in range(len(work_ids))])
+        params = {f"work_id_{i}": work_ids[i] for i in range(len(work_ids))}
+        params["project_id"] = project_id
+        result = conn.execute(
+            text(f"""
+                SELECT COUNT(*) FROM job_locked_works w JOIN jobs j ON w.job_id=j.id
+                WHERE j.project_id=:project_id
+                    AND (j.status IN ('running','cancelling') OR EXISTS (
+                        SELECT 1 FROM active_writers aw WHERE aw.job_id=j.id
+                    ))
+                    AND w.work_id IN ({placeholders})
+            """),
+            params,
+        )
+        if int(result.scalar_one()) > 0:
+            raise RuntimeError("RECORD_LOCKED")
 
-        Raises:
-            RuntimeError: If record is locked by another job
-
-        """
-        with self.catalog_engine.connect() as conn:
-            # Find if any running records/project jobs affect these work IDs
-            placeholders = ",".join([f":work_id_{i}" for i in range(len(work_ids))])
-            params = {f"work_id_{i}": work_ids[i] for i in range(len(work_ids))}
-            params["project_id"] = project_id
-
-            # Check for running project jobs (block all records)
-            result = conn.execute(
-                text("""
-                    SELECT COUNT(*) FROM jobs j
-                    JOIN active_writers aw ON j.id = aw.job_id
-                    WHERE j.project_id = :project_id
-                        AND j.status = 'running'
-                        AND aw.scope_json LIKE '%"scope":"project"%'
-                """),
-                {"project_id": project_id},
-            )
-            if int(result.scalar_one()) > 0:
-                raise RuntimeError("PROJECT_BUSY")
-
-            # Check for running records jobs with overlapping work IDs
-            result = conn.execute(
-                text(f"""
-                    SELECT COUNT(*) FROM job_locked_works
-                    WHERE job_id IN (
-                        SELECT j.id FROM jobs j
-                        WHERE j.project_id = :project_id
-                            AND j.status = 'running'
-                    )
-                    AND work_id IN ({placeholders})
-                """),
-                params,
-            )
-            if int(result.scalar_one()) > 0:
-                raise RuntimeError("RECORD_LOCKED")
-
-    def _check_project_busy(self, project_id: str) -> None:
-        """Check if project is busy with another write.
-
-        Raises:
-            RuntimeError: If project is busy
-
-        """
-        with self.catalog_engine.connect() as conn:
-            # Check for any running project job
-            result = conn.execute(
-                text("""
-                    SELECT COUNT(*) FROM jobs j
-                    WHERE j.project_id = :project_id
-                        AND j.status = 'running'
-                        AND j.scope_json LIKE '%"scope":"project"%'
-                """),
-                {"project_id": project_id},
-            )
-            if int(result.scalar_one()) > 0:
-                raise RuntimeError("PROJECT_BUSY")
+    def _check_project_busy(self, project_id: str, conn: Optional[Connection] = None) -> None:
+        """Refuse interactive writes while a project-scope job is running."""
+        if conn is None:
+            with self.catalog_engine.connect() as connection:
+                self._check_project_busy(project_id, connection)
+            return
+        result = conn.execute(
+            text("""
+                SELECT COUNT(*) FROM jobs
+                WHERE project_id=:project_id AND json_extract(scope_json, '$.scope')='project'
+                    AND (status IN ('running','cancelling') OR EXISTS (
+                        SELECT 1 FROM active_writers aw WHERE aw.job_id=jobs.id
+                    ))
+            """),
+            {"project_id": project_id},
+        )
+        if int(result.scalar_one()) > 0:
+            raise RuntimeError("PROJECT_BUSY")
 
     def acquire_system_lease(
         self,
@@ -361,195 +298,139 @@ class WriteCoordinator:
         owner: str,
         duration_seconds: int = 300,
     ) -> int:
-        """Acquire a system lease (for maintenance operations).
-
-        Returns a new fencing token if lease was acquired or reclaimed.
-
-        Args:
-            name: Lease name (e.g., "migration", "full-backup")
-            owner: Owner identifier (usually worker ID)
-            duration_seconds: Lease duration
-
-        Returns:
-            Fencing token (for stale-lease detection)
-
-        """
+        """Acquire a named maintenance lease with a monotonically increasing token."""
+        if duration_seconds <= 0:
+            raise ValueError("Lease duration must be positive")
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(seconds=duration_seconds)
-
         with self.catalog_engine.begin() as conn:
-            # Check if lease exists
-            result = conn.execute(
+            conn.execute(text("BEGIN IMMEDIATE"))
+            row = conn.execute(
                 text("""
-                    SELECT owner, fencing_token, expires_at FROM system_leases
-                    WHERE name = :name
+                    SELECT COALESCE(owner, holder_id), fencing_token,
+                           julianday(expires_at) > julianday(:now)
+                    FROM system_leases WHERE lease_key=:name
                 """),
-                {"name": name},
-            )
-            row = result.fetchone()
-
+                {"name": name, "now": now},
+            ).fetchone()
+            if row and row[0] and row[2]:
+                raise RuntimeError(f"Lease {name} held by {row[0]}")
+            token = int(row[1] or 0) + 1 if row else 1
+            params = {
+                "name": name,
+                "owner": owner,
+                "state": BarrierState.RELEASED,
+                "token": token,
+                "now": now,
+                "expires_at": expires_at,
+            }
             if row:
-                existing_owner, fencing_token, lease_expires = row
-
-                # If lease hasn't expired, can't acquire
-                if lease_expires and lease_expires > now:
-                    raise RuntimeError(f"Lease {name} held by {existing_owner}")
-
-                # Lease expired - reclaim with higher fencing token
-                new_token = int(fencing_token) + 1
                 conn.execute(
                     text("""
-                        UPDATE system_leases
-                        SET owner = :owner, fencing_token = :token, expires_at = :expires_at
-                        WHERE name = :name
+                        UPDATE system_leases SET name=:name, owner=:owner, holder_id=:owner,
+                            state=:state, fencing_token=:token, acquired_at=:now,
+                            expires_at=:expires_at WHERE lease_key=:name
                     """),
-                    {
-                        "name": name,
-                        "owner": owner,
-                        "token": new_token,
-                        "expires_at": expires_at,
-                    },
+                    params,
                 )
-                return new_token
             else:
-                # New lease
                 conn.execute(
                     text("""
-                        INSERT INTO system_leases (name, owner, state, fencing_token, expires_at)
-                        VALUES (:name, :owner, :state, :token, :expires_at)
+                        INSERT INTO system_leases
+                            (lease_key, name, holder_id, owner, state, fencing_token,
+                             acquired_at, expires_at)
+                        VALUES (:name, :name, :owner, :owner, :state, :token, :now, :expires_at)
                     """),
-                    {
-                        "name": name,
-                        "owner": owner,
-                        "state": BarrierState.RELEASED,
-                        "token": 1,
-                        "expires_at": expires_at,
-                    },
+                    params,
                 )
-                return 1
+            return token
 
     def release_system_lease(self, name: str, fencing_token: int) -> bool:
-        """Release a system lease.
-
-        Args:
-            name: Lease name
-            fencing_token: Fencing token (for detection of stale operations)
-
-        Returns:
-            True if released, False if token mismatch (stale operation)
-
-        """
+        """Release a lease without losing its fencing generation or required timestamps."""
         with self.catalog_engine.begin() as conn:
             result = conn.execute(
                 text("""
-                    UPDATE system_leases
-                    SET owner = NULL, expires_at = NULL
-                    WHERE name = :name AND fencing_token = :token
-                """),
-                {"name": name, "token": fencing_token},
-            )
-            return result.rowcount > 0
-
-    def raise_barrier(
-        self,
-        owner: str,
-        fencing_token: int,
-    ) -> None:
-        """Raise the write barrier to draining state.
-
-        Args:
-            owner: Lease owner (maintenance operation)
-            fencing_token: Fencing token
-
-        """
-        with self.catalog_engine.begin() as conn:
-            conn.execute(
-                text("""
-                    UPDATE system_leases
-                    SET state = :state
-                    WHERE name = 'write-barrier' AND owner = :owner AND fencing_token = :token
+                    UPDATE system_leases SET owner=NULL, holder_id=NULL,
+                        expires_at=:now, state=:state
+                    WHERE lease_key=:name AND fencing_token=:token AND owner IS NOT NULL
                 """),
                 {
-                    "state": BarrierState.DRAINING,
-                    "owner": owner,
+                    "name": name,
                     "token": fencing_token,
+                    "now": datetime.now(timezone.utc),
+                    "state": BarrierState.RELEASED,
                 },
             )
+            return bool(result.rowcount)
+
+    def _set_barrier_state(
+        self, conn: Connection, owner: str, fencing_token: int, expected: str, target: str
+    ) -> bool:
+        result = conn.execute(
+            text("""
+                UPDATE system_leases SET state=:target
+                WHERE lease_key='write-barrier' AND owner=:owner AND fencing_token=:token
+                    AND state=:expected AND julianday(expires_at)>julianday(:now)
+            """),
+            {
+                "owner": owner,
+                "token": fencing_token,
+                "expected": expected,
+                "target": target,
+                "now": datetime.now(timezone.utc),
+            },
+        )
+        return bool(result.rowcount)
+
+    def raise_barrier(self, owner: str, fencing_token: int) -> None:
+        """Prevent admission of any new application-data writer."""
+        with self.catalog_engine.begin() as conn:
+            conn.execute(text("BEGIN IMMEDIATE"))
+            if not self._set_barrier_state(
+                conn, owner, fencing_token, BarrierState.RELEASED, BarrierState.DRAINING
+            ):
+                raise RuntimeError("Write-barrier lease not held")
 
     def freeze_barrier(
         self,
         owner: str,
         fencing_token: int,
-        drain_timeout: int = BARRIER_DRAIN_TIMEOUT_SECONDS,
+        drain_timeout: float = BARRIER_DRAIN_TIMEOUT_SECONDS,
     ) -> bool:
-        """Transition barrier from draining to frozen.
-
-        Args:
-            owner: Lease owner
-            fencing_token: Fencing token
-            drain_timeout: Max time to wait for active writers to drain
-
-        Returns:
-            True if frozen, False if timeout (still have active writers)
-
-        """
-        start = time.time()
-
-        while time.time() - start < drain_timeout:
-            with self.catalog_engine.connect() as conn:
-                # Count active writers
-                result = conn.execute(
-                    text("""
-                        SELECT COUNT(*) FROM active_writers
-                        WHERE expires_at > :now
-                    """),
-                    {"now": datetime.now(timezone.utc)},
-                )
-                if result.scalar() == 0:
-                    # All writers drained, freeze it
-                    with self.catalog_engine.begin() as conn:
-                        conn.execute(
-                            text("""
-                                UPDATE system_leases
-                                SET state = :state
-                                WHERE name = 'write-barrier' AND owner = :owner AND
-                                    fencing_token = :token
-                            """),
-                            {
-                                "state": BarrierState.FROZEN,
-                                "owner": owner,
-                                "token": fencing_token,
-                            },
-                        )
-                    # Clear cache
-                    self._barrier_cache_time = 0
-                    return True
-
-            time.sleep(1)
-
-        # Timeout - couldn't freeze
-        return False
+        """Freeze only when registered writers have drained; release on timeout."""
+        deadline = time.monotonic() + drain_timeout
+        while True:
+            with self.catalog_engine.begin() as conn:
+                conn.execute(text("BEGIN IMMEDIATE"))
+                state = self._read_barrier_state(conn)
+                if (
+                    state["state"] != BarrierState.DRAINING
+                    or state["owner"] != owner
+                    or state["fencing_token"] != fencing_token
+                ):
+                    return False
+                # A stale lease alone cannot prove the process stopped writing
+                # (e.g. a long-paused host). Fail conservatively rather than freeze
+                # over a registered writer. Abandoned registrations can be cleared
+                # only during offline recovery, after all writer processes stop.
+                active = conn.execute(text("SELECT COUNT(*) FROM active_writers")).scalar_one()
+                if not active:
+                    return self._set_barrier_state(
+                        conn, owner, fencing_token, BarrierState.DRAINING, BarrierState.FROZEN
+                    )
+                if time.monotonic() >= deadline:
+                    self._set_barrier_state(
+                        conn, owner, fencing_token, BarrierState.DRAINING, BarrierState.RELEASED
+                    )
+                    return False
+            time.sleep(0.05)
 
     def release_barrier(self, owner: str, fencing_token: int) -> None:
-        """Release the write barrier back to released state.
-
-        Args:
-            owner: Lease owner
-            fencing_token: Fencing token
-
-        """
+        """Release the barrier only for the current owner and fencing token."""
         with self.catalog_engine.begin() as conn:
-            conn.execute(
-                text("""
-                    UPDATE system_leases
-                    SET state = :state
-                    WHERE name = 'write-barrier' AND owner = :owner AND fencing_token = :token
-                """),
-                {
-                    "state": BarrierState.RELEASED,
-                    "owner": owner,
-                    "token": fencing_token,
-                },
-            )
-        # Clear cache
-        self._barrier_cache_time = 0
+            conn.execute(text("BEGIN IMMEDIATE"))
+            for expected in (BarrierState.DRAINING, BarrierState.FROZEN):
+                if self._set_barrier_state(
+                    conn, owner, fencing_token, expected, BarrierState.RELEASED
+                ):
+                    return

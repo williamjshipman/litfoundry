@@ -1,5 +1,6 @@
 """Project API endpoints."""
 
+import json
 import shutil
 import sqlite3
 from contextlib import closing
@@ -15,6 +16,7 @@ from sqlalchemy import and_, func, or_, text
 from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.errors import ApiError, catalogue_unavailable_error, get_or_create_request_id
+from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import (
     create_etag,
     parse_pagination_params,
@@ -94,7 +96,7 @@ def log_admin_project_access(user_id: str, project_id: str):
             details=f"Admin opened project '{project.title}'",
             status="success",
             error_message=None,
-            request_id=request.headers.get("X-Request-ID", str(uuid4())),
+            request_id=get_or_create_request_id(),
             ip_address=request.remote_addr or "unknown",
             created_at=datetime.now(timezone.utc),
         )
@@ -113,6 +115,8 @@ def _authenticated_user_id() -> str:
         identity = get_jwt_identity()
     except CSRFError:
         raise ApiError(code="FORBIDDEN", status=403, message="CSRF verification failed") from None
+    except ApiError:
+        raise
     except Exception:
         raise ApiError(
             code="UNAUTHENTICATED", status=401, message="Authentication required"
@@ -261,6 +265,7 @@ def list_projects():
 
 
 @bp.route("", methods=["POST"])
+@mutating_route()
 def create_project():
     """Provision a private project owned by the authenticated caller."""
     user_id = _authenticated_user_id()
@@ -483,7 +488,7 @@ def _lifecycle_owner(db_session, project_id):
     return user, project
 
 
-def _lifecycle_audit(db_session, user_id, project_id, action):
+def _lifecycle_audit(db_session, user_id, project_id, action, details=None):
     db_session.add(
         AuditEvent(
             id=str(uuid4()),
@@ -492,7 +497,7 @@ def _lifecycle_audit(db_session, user_id, project_id, action):
             resource_type="project",
             resource_id=project_id,
             status="success",
-            details=None,
+            details=json.dumps(details, sort_keys=True) if details is not None else None,
             error_message=None,
             request_id=get_or_create_request_id(),
             ip_address=request.remote_addr or "unknown",
@@ -549,18 +554,21 @@ def _set_archive_state(project_id: str, target: str):
 
 
 @bp.route("/<project_id>/archive", methods=["POST"])
+@mutating_route()
 def archive_project(project_id: str):
     """Archive a ready project; active operations must finish first."""
     return _set_archive_state(project_id, "archived")
 
 
 @bp.route("/<project_id>/unarchive", methods=["POST"])
+@mutating_route()
 def unarchive_project(project_id: str):
     """Restore an archived project to ready."""
     return _set_archive_state(project_id, "ready")
 
 
 @bp.route("/<project_id>", methods=["DELETE"])
+@mutating_route()
 def delete_project(project_id: str):
     """Revoke project access, drain jobs and move the folder to trash."""
     _authenticated_user_id()
@@ -774,6 +782,7 @@ def get_sharing(project_id: str):
 
 @bp.route("/<project_id>/sharing", methods=["PUT"])
 @project_permission(AccessLevel.OWNER)
+@mutating_route(project_scoped=True)
 def update_sharing(project_id: str):
     """Update sharing settings for a project.
 
@@ -793,76 +802,112 @@ def update_sharing(project_id: str):
     """
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        # Verify project exists
-        project = db_session.query(ProjectDirectory).filter_by(id=project_id).first()
-        if not project:
-            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
-
-        # Check authorization (must be owner or admin)
-        user_id = get_jwt_identity()
-        user = db_session.query(User).filter_by(id=user_id).first()
-        if not user:
-            raise ApiError(code="UNAUTHORIZED", status=401, message="User not found")
-
-        decision = authorize(user, project_id, db_session())
-        if decision.level not in [AccessLevel.OWNER, AccessLevel.ADMIN]:
+        # Lock the catalogue transaction before reading the old sharing values.
+        # The mutation and audit event must commit (or roll back) together.
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user, project = _lifecycle_owner(db_session, project_id)
+        if project.state_code != "ready":
             raise ApiError(
-                code="FORBIDDEN", status=403, message="Only owner and admin can update sharing"
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable for sharing changes",
+                details={
+                    "detail": "PROJECT_ARCHIVED"
+                    if project.state_code == "archived"
+                    else "PROJECT_UNAVAILABLE"
+                },
             )
 
-        data = request.get_json() or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Expected sharing object")
 
-        # Update visibility if provided
-        if "visibility" in data:
-            visibility = data["visibility"]
-            if visibility not in ["none", "viewer", "editor"]:
-                raise ApiError(
-                    code="VALIDATION_ERROR", status=400, message="Invalid visibility value"
-                )
+        old_acl = [
+            {"user_id": entry.user_id, "role": entry.role}
+            for entry in db_session.query(ProjectACL)
+            .filter_by(project_id=project_id)
+            .order_by(ProjectACL.user_id)
+            .all()
+        ]
+        old = {"visibility": project.public_access, "acl": old_acl}
+        visibility = data.get("visibility", project.public_access)
+        if visibility not in ("none", "viewer", "editor"):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid visibility value")
+        if (
+            "visibility" in data
+            and visibility == "editor"
+            and data.get("public_edit_confirmation") is not True
+        ):
+            raise ApiError(
+                code="VALIDATION_ERROR", status=400, message="Public edit confirmation required"
+            )
 
-            # Check for public edit confirmation
-            if visibility == "editor" and not data.get("public_edit_confirmation"):
-                raise ApiError(
-                    code="VALIDATION_ERROR", status=400, message="Public edit confirmation required"
-                )
-
-            project.public_access = visibility
-
-        # Update ACL if provided
+        new_acl = old_acl
         if "acl" in data:
-            acl_data = data["acl"]
-
-            # Clear existing ACL entries
-            db_session.query(ProjectACL).filter_by(project_id=project_id).delete()
-
-            # Add new ACL entries
-            for entry in acl_data:
+            if not isinstance(data["acl"], list):
+                raise ApiError(code="VALIDATION_ERROR", status=400, message="ACL must be a list")
+            new_acl = []
+            seen = set()
+            for entry in data["acl"]:
+                if not isinstance(entry, dict):
+                    raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid ACL entry")
                 user_id_acl = entry.get("user_id")
                 role = entry.get("role")
-
-                if not user_id_acl or not role:
+                if (
+                    not isinstance(user_id_acl, str)
+                    or not user_id_acl
+                    or role not in ("viewer", "editor", "deny")
+                ):
                     raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid ACL entry")
-
-                if role not in ["viewer", "editor", "deny"]:
-                    raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid role")
-
-                # Don't allow deny for admin
-                if role == "deny" and user_id_acl == "admin":
+                if user_id_acl in seen:
+                    raise ApiError(
+                        code="VALIDATION_ERROR", status=400, message="Duplicate ACL user"
+                    )
+                seen.add(user_id_acl)
+                target_user = db_session.get(User, user_id_acl)
+                if not target_user:
+                    raise ApiError(
+                        code="VALIDATION_ERROR", status=400, message="ACL user does not exist"
+                    )
+                if role == "deny" and target_user.role == "admin":
                     raise ApiError(
                         code="VALIDATION_ERROR", status=400, message="Cannot deny admin access"
                     )
+                new_acl.append({"user_id": user_id_acl, "role": role})
+            new_acl.sort(key=lambda entry: entry["user_id"])
 
-                acl_entry = ProjectACL(
-                    id=str(uuid4()),
-                    project_id=project_id,
-                    user_id=user_id_acl,
-                    role=role,
-                    granted_at=datetime.now(timezone.utc),
-                    updated_at=datetime.now(timezone.utc),
-                )
-                db_session.add(acl_entry)
-
-        project.updated_at = datetime.now(timezone.utc)
+        new = {"visibility": visibility, "acl": new_acl}
+        if new != old:
+            now = datetime.now(timezone.utc)
+            project.public_access = visibility
+            project.updated_at = now
+            if new_acl != old_acl:
+                # Preserve unchanged grants and their original timestamps.
+                existing = {
+                    entry.user_id: entry
+                    for entry in db_session.query(ProjectACL).filter_by(project_id=project_id)
+                }
+                for entry in new_acl:
+                    old_entry = existing.pop(entry["user_id"], None)
+                    if old_entry is None:
+                        db_session.add(
+                            ProjectACL(
+                                id=str(uuid4()),
+                                project_id=project_id,
+                                user_id=entry["user_id"],
+                                role=entry["role"],
+                                granted_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    elif old_entry.role != entry["role"]:
+                        old_entry.role = entry["role"]
+                        old_entry.updated_at = now
+                for old_entry in existing.values():
+                    db_session.delete(old_entry)
+            _lifecycle_audit(
+                db_session, user.id, project_id, "sharing_changed", {"old": old, "new": new}
+            )
         db_session.commit()
 
         # Return updated sharing settings
@@ -996,11 +1041,7 @@ def lookup_users():
         }
 
     """
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
-    except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
+    user_id = _authenticated_user_id()
 
     # Check rate limit
     if not _check_rate_limit(user_id):
@@ -1061,219 +1102,179 @@ def lookup_users():
         db_session.remove()
 
 
-# Admin endpoints for project quarantine/release
+# Admin project operations and canonical owner/admin transfer paths.
 admin_bp = Blueprint("admin_projects", __name__, url_prefix="/api/v1/admin/projects")
+admin_users_bp = Blueprint("admin_project_users", __name__, url_prefix="/api/v1/admin/users")
+
+
+def _project_admin(db_session):
+    user_id = _authenticated_user_id()
+    user = db_session.get(User, user_id)
+    if not user or user.role != "admin" or not user.active:
+        raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
+    return user
+
+
+def _set_quarantine_state(project_id: str, target: str):
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user = _project_admin(db_session)
+        project = db_session.get(ProjectDirectory, project_id)
+        if not project:
+            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+        allowed = (
+            ("ready", "archived", "error", "quarantined")
+            if target == "quarantined"
+            else ("quarantined", "ready")
+        )
+        old = project.state_code
+        if old not in allowed:
+            raise ApiError(code="CONFLICT", status=409, message="Project unavailable")
+        if old != target:
+            project.state_code = target
+            project.updated_at = datetime.now(timezone.utc)
+            _lifecycle_audit(
+                db_session,
+                user.id,
+                project_id,
+                "quarantine" if target == "quarantined" else "release",
+                {"old": {"state_code": old}, "new": {"state_code": target}},
+            )
+        db_session.commit()
+        return jsonify({"status": target})
+    finally:
+        db_session.remove()
 
 
 @admin_bp.route("/<project_id>/quarantine", methods=["POST"])
+@mutating_route()
 def quarantine_project(project_id: str):
-    """Admin: Quarantine a project (admin only)."""
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
-    except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
-
-    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
-    try:
-        # Check admin status
-        user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or user.role != "admin" or not user.active:
-            raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
-
-        # Check project exists
-        project = (
-            db_session.query(ProjectDirectory)
-            .filter(ProjectDirectory.id == project_id)
-            .one_or_none()
-        )
-
-        if not project:
-            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
-
-        # Quarantine
-        project.state_code = "quarantined"
-        project.updated_at = datetime.now(timezone.utc)
-
-        # Record audit event
-        audit = AuditEvent(
-            actor_user_id=user_id,
-            action="quarantine",
-            resource_type="project",
-            resource_id=project_id,
-        )
-        db_session.add(audit)
-        db_session.commit()
-
-        return jsonify({"status": "quarantined"})
-    finally:
-        db_session.remove()
+    """Admin: Quarantine a project."""
+    return _set_quarantine_state(project_id, "quarantined")
 
 
 @admin_bp.route("/<project_id>/release", methods=["POST"])
+@mutating_route()
 def release_project(project_id: str):
-    """Admin: Release a quarantined project (admin only)."""
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
-    except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
+    """Admin: Release a quarantined project after repair."""
+    return _set_quarantine_state(project_id, "ready")
 
+
+def _transfer_project(project_id: str, admin_only: bool):
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        # Check admin status
-        user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or user.role != "admin" or not user.active:
-            raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
-
-        # Check project exists
-        project = (
-            db_session.query(ProjectDirectory)
-            .filter(ProjectDirectory.id == project_id)
-            .one_or_none()
-        )
-
-        if not project:
-            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
-
-        # Release
-        project.state_code = "ready"
-        project.updated_at = datetime.now(timezone.utc)
-
-        # Record audit event
-        audit = AuditEvent(
-            actor_user_id=user_id,
-            action="release",
-            resource_type="project",
-            resource_id=project_id,
-        )
-        db_session.add(audit)
-        db_session.commit()
-
-        return jsonify({"status": "ready"})
-    finally:
-        db_session.remove()
-
-
-@admin_bp.route("/<project_id>/transfer-to", methods=["POST"])
-def admin_transfer_project(project_id: str):
-    """Admin: Transfer project to another owner (admin only)."""
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
-    except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
-
-    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
-    try:
-        # Check admin status
-        user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or user.role != "admin" or not user.active:
-            raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
-
-        data = request.get_json() or {}
-        new_owner_id = data.get("owner_id", "").strip()
-
-        if not new_owner_id:
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        if admin_only:
+            user = _project_admin(db_session)
+            project = db_session.get(ProjectDirectory, project_id)
+            if not project:
+                raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+        else:
+            user, project = _lifecycle_owner(db_session, project_id)
+        if project.state_code != "ready":
+            raise ApiError(
+                code="CONFLICT",
+                status=409,
+                message="Project unavailable",
+                details={
+                    "detail": "PROJECT_ARCHIVED"
+                    if project.state_code == "archived"
+                    else "PROJECT_UNAVAILABLE"
+                },
+            )
+        data = request.get_json(silent=True)
+        new_owner_id = data.get("owner_id") if isinstance(data, dict) else None
+        if not isinstance(new_owner_id, str) or not new_owner_id.strip():
             raise ApiError(code="VALIDATION_ERROR", status=400, message="owner_id is required")
-
-        # Check project exists
-        project = (
-            db_session.query(ProjectDirectory)
-            .filter(ProjectDirectory.id == project_id)
-            .one_or_none()
-        )
-
-        if not project:
-            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
-
-        # Check new owner exists
-        new_owner = db_session.query(User).filter(User.id == new_owner_id).one_or_none()
-        if not new_owner:
-            raise ApiError(code="VALIDATION_ERROR", status=400, message="New owner does not exist")
-
-        # Transfer
-        project.owner_user_id = new_owner_id
-        project.updated_at = datetime.now(timezone.utc)
-
-        # Record audit event
-        audit = AuditEvent(
-            actor_user_id=user_id,
-            action="transfer_ownership",
-            resource_type="project",
-            resource_id=project_id,
-            details=f"to {new_owner_id}",
-        )
-        db_session.add(audit)
+        new_owner = db_session.get(User, new_owner_id)
+        if not new_owner or not new_owner.active:
+            raise ApiError(
+                code="VALIDATION_ERROR", status=400, message="New owner must be an active account"
+            )
+        old_owner = project.owner_user_id
+        if old_owner != new_owner.id:
+            project.owner_user_id = new_owner.id
+            project.updated_at = datetime.now(timezone.utc)
+            _lifecycle_audit(
+                db_session,
+                user.id,
+                project.id,
+                "transfer_ownership",
+                {"old": {"owner_user_id": old_owner}, "new": {"owner_user_id": new_owner.id}},
+            )
         db_session.commit()
-
         return jsonify({"status": "transferred"})
     finally:
         db_session.remove()
 
 
-# Endpoint to transfer all projects from one user to another
-@admin_bp.route("/transfer-all", methods=["POST"])
-def transfer_all_user_projects():
-    """Admin: Transfer all projects from one user to another (admin only)."""
-    try:
-        verify_jwt_in_request()
-        user_id = get_jwt_identity()
-    except Exception:
-        raise ApiError(code="UNAUTHORIZED", status=401, message="Authentication required")
+@bp.route("/<project_id>/transfer-ownership", methods=["POST"])
+@mutating_route()
+def transfer_project(project_id: str):
+    """Owner or administrator: transfer project without moving files."""
+    return _transfer_project(project_id, admin_only=False)
 
+
+@admin_bp.route("/<project_id>/transfer-to", methods=["POST"])
+@mutating_route()
+def admin_transfer_project(project_id: str):
+    """Admin-only compatibility route for ownership transfer."""
+    return _transfer_project(project_id, admin_only=True)
+
+
+@admin_bp.route("/transfer-all", methods=["POST"])
+@admin_users_bp.route("/<user_id>/transfer-projects", methods=["POST"])
+@mutating_route()
+def transfer_all_user_projects(user_id: str | None = None):
+    """Administrator: Transfer all projects in one audited transaction."""
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        # Check admin status
-        user = db_session.query(User).filter(User.id == user_id).one_or_none()
-        if not user or user.role != "admin" or not user.active:
-            raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
-
-        data = request.get_json() or {}
-        from_user_id = data.get("from_user_id", "").strip()
-        to_user_id = data.get("to_user_id", "").strip()
-
-        if not from_user_id or not to_user_id:
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user = _project_admin(db_session)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ApiError(code="VALIDATION_ERROR", status=400, message="Expected transfer object")
+        from_user_id = user_id if user_id is not None else data.get("from_user_id")
+        to_user_id = data.get("to_user_id")
+        if not all(
+            isinstance(value, str) and value.strip() for value in (from_user_id, to_user_id)
+        ):
             raise ApiError(
                 code="VALIDATION_ERROR",
                 status=400,
-                message="from_user_id and to_user_id are required",
+                message="Both source and destination are required",
             )
-
-        # Check both users exist
-        from_user = db_session.query(User).filter(User.id == from_user_id).one_or_none()
-        to_user = db_session.query(User).filter(User.id == to_user_id).one_or_none()
-
-        if not from_user or not to_user:
+        from_user = db_session.get(User, from_user_id)
+        to_user = db_session.get(User, to_user_id)
+        if not from_user or not to_user or not to_user.active:
             raise ApiError(
-                code="VALIDATION_ERROR", status=400, message="One or both users do not exist"
+                code="VALIDATION_ERROR",
+                status=400,
+                message="Destination must be active and both users must exist",
             )
-
-        # Get all projects owned by from_user
         projects = (
             db_session.query(ProjectDirectory)
-            .filter(ProjectDirectory.owner_id == from_user_id)
+            .filter(ProjectDirectory.owner_user_id == from_user.id)
             .all()
         )
-
-        # Transfer each project
         now = datetime.now(timezone.utc)
+        count = 0
         for project in projects:
-            project.owner_id = to_user_id
+            if project.owner_user_id == to_user.id or project.state_code == "deleting":
+                continue
+            old_owner = project.owner_user_id
+            project.owner_user_id = to_user.id
             project.updated_at = now
-
-            # Record audit event
-            audit = AuditEvent(
-                actor_user_id=user_id,
-                action="transfer_ownership",
-                resource_type="project",
-                resource_id=project.id,
-                details=f"bulk transfer from {from_user_id} to {to_user_id}",
+            _lifecycle_audit(
+                db_session,
+                user.id,
+                project.id,
+                "transfer_ownership",
+                {"old": {"owner_user_id": old_owner}, "new": {"owner_user_id": to_user.id}},
             )
-            db_session.add(audit)
-
+            count += 1
         db_session.commit()
-
-        return jsonify({"status": "transferred", "projects_count": len(projects)})
+        return jsonify({"status": "transferred", "projects_count": count})
     finally:
         db_session.remove()

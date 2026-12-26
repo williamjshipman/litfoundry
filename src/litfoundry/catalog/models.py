@@ -200,6 +200,10 @@ class SystemLease(Base):
     acquired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, unique=True, index=True)
+    state: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    owner: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    fencing_token: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 class ProjectACL(Base):

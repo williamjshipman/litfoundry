@@ -17,10 +17,10 @@ from litfoundry.auth.bootstrap import (
     write_bootstrap_token_file,
 )
 from litfoundry.catalog import (
-    Base,
     BootstrapToken,
     User,
     create_catalog_engine,
+    run_alembic_upgrade,
 )
 
 
@@ -38,7 +38,7 @@ def test_db(temp_data_root):
     """Create a test database."""
     catalog_path = temp_data_root / "catalog.sqlite"
     engine = create_catalog_engine(catalog_path)
-    Base.metadata.create_all(engine)
+    run_alembic_upgrade(catalog_path)
     return engine
 
 

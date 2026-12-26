@@ -4,6 +4,7 @@
  */
 
 import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
+import { apiClient } from '/frontend/js/api-client.js';
 
 export default {
   name: 'PasswordChangePage',
@@ -31,24 +32,13 @@ export default {
       loading.value = true;
 
       try {
-        const response = await fetch('/api/v1/auth/password', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({
-            current_password: currentPassword.value,
-            new_password: newPassword.value,
-          }),
+        await apiClient.put('/auth/password', {
+          current_password: currentPassword.value,
+          new_password: newPassword.value,
         });
-
-        if (response.ok) {
-          window.location.href = '/dashboard';
-        } else {
-          const data = await response.json();
-          error.value = data.message || 'Password change failed';
-        }
+        window.location.href = '/';
       } catch (err) {
-        error.value = 'An error occurred';
+        error.value = err.message || 'Password change failed';
       } finally {
         loading.value = false;
       }
@@ -65,8 +55,9 @@ export default {
             error.value && h('div', { class: 'text-red-600 mb-4' }, error.value),
             h('form', { onSubmit: handleSubmit, class: 'space-y-4' }, [
               h('div', {}, [
-                h('label', { class: 'block text-sm font-medium mb-1' }, 'Current Password'),
+                h('label', { for: 'current-password', class: 'block text-sm font-medium mb-1' }, 'Current Password'),
                 h('input', {
+                  id: 'current-password',
                   type: 'password',
                   required: true,
                   value: currentPassword.value,
@@ -75,8 +66,9 @@ export default {
                 }),
               ]),
               h('div', {}, [
-                h('label', { class: 'block text-sm font-medium mb-1' }, 'New Password'),
+                h('label', { for: 'new-password', class: 'block text-sm font-medium mb-1' }, 'New Password'),
                 h('input', {
+                  id: 'new-password',
                   type: 'password',
                   required: true,
                   value: newPassword.value,
@@ -85,8 +77,9 @@ export default {
                 }),
               ]),
               h('div', {}, [
-                h('label', { class: 'block text-sm font-medium mb-1' }, 'Confirm Password'),
+                h('label', { for: 'confirm-password', class: 'block text-sm font-medium mb-1' }, 'Confirm Password'),
                 h('input', {
+                  id: 'confirm-password',
                   type: 'password',
                   required: true,
                   value: confirmPassword.value,
