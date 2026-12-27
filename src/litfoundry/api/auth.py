@@ -23,8 +23,8 @@ from litfoundry.auth.sessions import (
     get_or_create_auth_settings,
     rotate_refresh_token,
 )
+from litfoundry.auth.throttle_policy import load_throttle_policy
 from litfoundry.auth.throttling import (
-    DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
     LoginThrottler,
     ThrottleResult,
     ThrottlingPolicy,
@@ -170,6 +170,8 @@ def login():
 
     """
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    reservation_id = None
+    active_throttler = None
     try:
         data = json_object()
         username = string_field(data, "username").strip()
@@ -194,30 +196,28 @@ def login():
 
         # Get auth settings and set up throttling
         auth_settings = get_or_create_auth_settings(db_session)
-        throttle_policy_dict = json.loads(auth_settings.throttle_policy_json)
+        throttle_policy_dict = load_throttle_policy(auth_settings.throttle_policy_json)
 
         ip_policy = ThrottlingPolicy(
-            max_attempts=throttle_policy_dict.get("per_ip_max_attempts", 10),
-            window_minutes=throttle_policy_dict.get("window_minutes", 15),
-            backoff_base_seconds=throttle_policy_dict.get("backoff_base_seconds", 1.0),
-            backoff_max_seconds=throttle_policy_dict.get("backoff_max_seconds", 900),
+            max_attempts=int(throttle_policy_dict.get("per_ip_max_attempts", 10)),
+            window_minutes=int(throttle_policy_dict.get("window_minutes", 15)),
+            backoff_base_seconds=float(throttle_policy_dict.get("backoff_base_seconds", 1.0)),
+            backoff_max_seconds=float(throttle_policy_dict.get("backoff_max_seconds", 900)),
         )
 
         # For AD throttling, use 3 per identifier per 15 minutes
         ad_identifier_policy = ThrottlingPolicy(
-            max_attempts=throttle_policy_dict.get(
-                "ad_per_identifier_max_attempts", DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS
-            ),
+            max_attempts=int(throttle_policy_dict["ad_per_identifier_max_attempts"]),
             window_minutes=15,
-            backoff_base_seconds=throttle_policy_dict.get("backoff_base_seconds", 1.0),
-            backoff_max_seconds=throttle_policy_dict.get("backoff_max_seconds", 900),
+            backoff_base_seconds=float(throttle_policy_dict.get("backoff_base_seconds", 1.0)),
+            backoff_max_seconds=float(throttle_policy_dict.get("backoff_max_seconds", 900)),
         )
 
         identifier_policy = ThrottlingPolicy(
-            max_attempts=throttle_policy_dict.get("per_identifier_max_attempts", 5),
-            window_minutes=throttle_policy_dict.get("window_minutes", 15),
-            backoff_base_seconds=throttle_policy_dict.get("backoff_base_seconds", 1.0),
-            backoff_max_seconds=throttle_policy_dict.get("backoff_max_seconds", 900),
+            max_attempts=int(throttle_policy_dict.get("per_identifier_max_attempts", 5)),
+            window_minutes=int(throttle_policy_dict.get("window_minutes", 15)),
+            backoff_base_seconds=float(throttle_policy_dict.get("backoff_base_seconds", 1.0)),
+            backoff_max_seconds=float(throttle_policy_dict.get("backoff_max_seconds", 900)),
         )
 
         throttler = LoginThrottler(ip_policy, identifier_policy)
@@ -265,9 +265,13 @@ def login():
                     throttle_identifier = f"sid:{binding.sid}"
 
         active_throttler = ad_throttler if provider_name == "active_directory" else throttler
-        throttle_check = active_throttler.check_throttle(
-            db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
-        )
+        # Keep admission transactions independent of provider queries and network work.
+        admission_factory = current_app.config["DB_SESSION_FACTORY"].session_factory
+        candidate_id = str(uuid4())
+        with admission_factory() as admission:
+            throttle_check = active_throttler.reserve(
+                admission, candidate_id, client_ip, throttle_identifier, is_admin_account
+            )
         if throttle_check["throttled"]:
             raise ApiError(
                 code="AUTH_THROTTLED",
@@ -276,6 +280,8 @@ def login():
                 details={"retry_after_seconds": throttle_check["retry_after_seconds"]},
             )
 
+        reservation_id = candidate_id
+
         # If AD alias metadata is stale, recheck the actual SID after the service
         # lookup but before the user-password bind; a renamed alias must not
         # grant extra password attempts. Known aliases are blocked above,
@@ -283,14 +289,15 @@ def login():
         resolved_throttle: ThrottleResult | None = None
 
         def admit_resolved_sid(sid: str) -> bool:
-            nonlocal throttle_identifier, resolved_throttle
-            key = f"sid:{sid}"
-            if key == throttle_identifier:
-                return True
-            throttle_identifier = key
-            resolved_throttle = active_throttler.check_throttle(
-                db_session, client_ip, identifier=key
-            )
+            nonlocal reservation_id, resolved_throttle
+            if reservation_id is None or active_throttler is None:
+                return False
+            with admission_factory() as admission:
+                resolved_throttle = active_throttler.transfer(
+                    admission, reservation_id, f"sid:{sid}"
+                )
+            if resolved_throttle["throttled"]:
+                reservation_id = None
             return not resolved_throttle["throttled"]
 
         provider: ActiveDirectoryProvider | LocalProvider
@@ -309,10 +316,6 @@ def login():
 
         # Only failed sign-ins consume the IP and identifier allowances.
         if not user or user.account_type != provider_name:
-            active_throttler.record_attempt(
-                db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
-            )
-            db_session.commit()
             raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid credentials")
 
         # A successful directory bind is verified domain contact. Persist it
@@ -320,17 +323,17 @@ def login():
         if provider_name == "active_directory":
             ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
             if ad_config is None or not ad_config.enabled:
-                active_throttler.record_attempt(
-                    db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
-                )
-                db_session.commit()
                 raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid credentials")
             ad_config.last_directory_success_at = datetime.now(timezone.utc)
 
-        active_throttler.reset_identifier(db_session, throttle_identifier, is_admin_account)
         user.last_login_at = datetime.now(timezone.utc)
         db_session.add(user)
         db_session.commit()
+
+        with admission_factory() as admission:
+            if not active_throttler.settle(admission, reservation_id, success=True):
+                raise ApiError(code="INTERNAL_ERROR", status=500, message="Login admission expired")
+        reservation_id = None
 
         from flask_jwt_extended import set_access_cookies, set_refresh_cookies
 
@@ -362,6 +365,9 @@ def login():
         raise ApiError(code="INTERNAL_ERROR", status=500, message="Login failed")
     finally:
         db_session.remove()
+        if reservation_id is not None and active_throttler is not None:
+            with admission_factory() as admission:
+                active_throttler.settle(admission, reservation_id, success=False)
 
 
 @auth_bp.route("/refresh", methods=["POST"])

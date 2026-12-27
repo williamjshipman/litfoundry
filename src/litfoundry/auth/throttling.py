@@ -4,9 +4,11 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from litfoundry.catalog import LoginThrottle
+from litfoundry.catalog.models import LoginReservation
 
 DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS = 3
 
@@ -89,10 +91,114 @@ class LoginThrottler:
         normalized = identifier.lower() if self.provider == "local" else identifier.casefold()
         return f"id:{self.provider}:{normalized.strip()}"
 
-    def reset_identifier(self, session: Session, identifier: str, is_admin: bool = False) -> None:
-        """Clear only the authenticated identifier; retain shared-IP failure history."""
-        if not is_admin:
-            session.query(LoginThrottle).filter_by(key=self.identifier_key(identifier)).delete()
+    def _capacity(
+        self, session: Session, key: str, policy: ThrottlingPolicy, column, now: datetime
+    ) -> ThrottleResult:
+        """Check failures and outstanding reservations under the writer lock."""
+        row = session.get(LoginThrottle, key)
+        attempts = 0
+        if row and row.expires_at.replace(tzinfo=timezone.utc) > now:
+            attempts = row.attempts
+        pending = session.query(LoginReservation).filter(column == key).count()
+        if attempts + pending >= policy.max_attempts:
+            backoff = self.calculate_backoff_seconds(attempts, policy)
+            return {"throttled": True, "retry_after_seconds": max(1, math.ceil(backoff))}
+        return {"throttled": False, "retry_after_seconds": None}
+
+    @staticmethod
+    def _lock_reservations(session: Session) -> datetime:
+        session.execute(text("BEGIN IMMEDIATE"))
+        now = datetime.now(timezone.utc)
+        session.query(LoginReservation).filter(LoginReservation.expires_at <= now).delete()
+        return now
+
+    def reserve(
+        self, session: Session, reservation_id: str, ip: str, identifier: str, is_admin: bool
+    ) -> ThrottleResult:
+        """Admit one request atomically; caller supplies an independent short session."""
+        now = self._lock_reservations(session)
+        ip_key = f"ip:{ip}"
+        key = None if is_admin else self.identifier_key(identifier)
+        result = self._capacity(session, ip_key, self.ip_policy, LoginReservation.ip_key, now)
+        if not result["throttled"] and key is not None:
+            result = self._capacity(
+                session, key, self.identifier_policy, LoginReservation.identifier_key, now
+            )
+        if not result["throttled"]:
+            # Conservatively retain reservations from crashed processes for 24h.
+            # Finite provider timeouts normally settle long before this deadline.
+            session.add(
+                LoginReservation(
+                    id=reservation_id,
+                    ip_key=ip_key,
+                    identifier_key=key,
+                    expires_at=now + timedelta(hours=24),
+                )
+            )
+        session.commit()
+        return result
+
+    def transfer(self, session: Session, reservation_id: str, identifier: str) -> ThrottleResult:
+        """Atomically move the pending identifier to a resolved AD SID."""
+        now = self._lock_reservations(session)
+        reservation = session.get(LoginReservation, reservation_id)
+        if reservation is None:
+            session.commit()
+            return {"throttled": True, "retry_after_seconds": 1}
+        key = self.identifier_key(identifier)
+        if reservation.identifier_key == key:
+            reservation.expires_at = now + timedelta(hours=24)
+            session.commit()
+            return {"throttled": False, "retry_after_seconds": None}
+        result = self._capacity(
+            session, key, self.identifier_policy, LoginReservation.identifier_key, now
+        )
+        if result["throttled"]:
+            session.delete(reservation)
+        else:
+            reservation.identifier_key = key
+            reservation.expires_at = now + timedelta(hours=24)
+        session.commit()
+        return result
+
+    def settle(self, session: Session, reservation_id: str, success: bool) -> bool:
+        """Turn a pending reservation into a failure, or release it on success."""
+        self._lock_reservations(session)
+        reservation = session.get(LoginReservation, reservation_id)
+        if reservation is None:
+            session.commit()
+            return False
+        if success:
+            if reservation.identifier_key is not None:
+                session.query(LoginThrottle).filter_by(key=reservation.identifier_key).delete()
+        else:
+            self._record_key(session, reservation.ip_key, self.ip_policy)
+            if reservation.identifier_key is not None:
+                self._record_key(session, reservation.identifier_key, self.identifier_policy)
+        session.delete(reservation)
+        session.commit()
+        return True
+
+    @staticmethod
+    def _record_key(session: Session, key: str, policy: ThrottlingPolicy) -> None:
+        now = datetime.now(timezone.utc)
+        row = session.get(LoginThrottle, key)
+        if row is None:
+            session.add(
+                LoginThrottle(
+                    key=key,
+                    attempts=1,
+                    last_attempt_at=now,
+                    expires_at=now + timedelta(minutes=policy.window_minutes),
+                )
+            )
+        else:
+            if row.expires_at.replace(tzinfo=timezone.utc) > now:
+                row.attempts += 1
+            else:
+                row.attempts = 1
+                row.expires_at = now + timedelta(minutes=policy.window_minutes)
+            row.last_attempt_at = now
 
     def calculate_backoff_seconds(self, attempts: int, policy: ThrottlingPolicy) -> float:
         """Calculate exponential backoff based on attempt count.
@@ -112,156 +218,11 @@ class LoginThrottler:
             return 0.0
 
         excess_attempts = attempts - policy.max_attempts + 1
-        backoff = policy.backoff_base_seconds * math.pow(2, excess_attempts - 1)
-        return min(backoff, policy.backoff_max_seconds)
-
-    def check_throttle(
-        self,
-        session: Session,
-        ip_address: str,
-        identifier: str | None = None,
-        is_admin: bool = False,
-    ) -> ThrottleResult:
-        """Check if login should be throttled.
-
-        Returns a dictionary with:
-        - throttled: bool - True if should be throttled
-        - retry_after_seconds: int or None - seconds to wait if throttled
-
-        Args:
-            session: SQLAlchemy session
-            ip_address: Client IP address
-            identifier: Username/identifier (None for admin check per-IP only)
-            is_admin: True if admin account (skip per-identifier check)
-
-        Returns:
-            dict with throttle state
-
-        """
-        now = datetime.now(timezone.utc)
-        result: ThrottleResult = {"throttled": False, "retry_after_seconds": None}
-
-        # Check IP throttle
-        ip_key = f"ip:{ip_address}"
-        ip_throttle = session.query(LoginThrottle).filter_by(key=ip_key).first()
-
-        ip_attempts = 0
-        ip_backoff = 0.0
-
-        if ip_throttle:
-            # Ensure expires_at is timezone-aware for comparison
-            expires_at = ip_throttle.expires_at
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-            if expires_at > now:
-                ip_attempts = ip_throttle.attempts
-                ip_backoff = self.calculate_backoff_seconds(ip_attempts, self.ip_policy)
-                if ip_backoff > 0:
-                    result["throttled"] = True
-                    result["retry_after_seconds"] = int(math.ceil(ip_backoff))
-                    return result
-
-        # Check per-identifier throttle (skip for admin)
-        if not is_admin and identifier:
-            identifier_key = self.identifier_key(identifier)
-            id_throttle = session.query(LoginThrottle).filter_by(key=identifier_key).first()
-
-            id_attempts = 0
-            id_backoff = 0.0
-
-            if id_throttle:
-                # Ensure expires_at is timezone-aware for comparison
-                expires_at = id_throttle.expires_at
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-                if expires_at > now:
-                    id_attempts = id_throttle.attempts
-                    id_backoff = self.calculate_backoff_seconds(id_attempts, self.identifier_policy)
-                    if id_backoff > 0:
-                        result["throttled"] = True
-                        result["retry_after_seconds"] = int(math.ceil(id_backoff))
-                        return result
-
-        return result
-
-    def record_attempt(
-        self,
-        session: Session,
-        ip_address: str,
-        identifier: str | None = None,
-        is_admin: bool = False,
-    ) -> None:
-        """Record a login attempt.
-
-        Updates throttle counters for IP and identifier, managing sliding window.
-
-        Args:
-            session: SQLAlchemy session
-            ip_address: Client IP address
-            identifier: Username/identifier (None for admin check per-IP only)
-            is_admin: True if admin account (skip per-identifier check)
-
-        """
-        now = datetime.now(timezone.utc)
-        window_expiry = now + timedelta(minutes=self.ip_policy.window_minutes)
-
-        # Update IP throttle
-        ip_key = f"ip:{ip_address}"
-        ip_throttle = session.query(LoginThrottle).filter_by(key=ip_key).first()
-
-        if not ip_throttle:
-            ip_throttle = LoginThrottle(
-                key=ip_key,
-                attempts=1,
-                last_attempt_at=now,
-                expires_at=window_expiry,
-            )
-            session.add(ip_throttle)
-        else:
-            # Ensure expires_at is timezone-aware for comparison
-            expires_at = ip_throttle.expires_at
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-            if expires_at > now:
-                # Window still active: increment counter
-                ip_throttle.attempts += 1
-                ip_throttle.last_attempt_at = now
-            else:
-                # Window expired: reset counter
-                ip_throttle.attempts = 1
-                ip_throttle.last_attempt_at = now
-                ip_throttle.expires_at = window_expiry
-
-        # Update per-identifier throttle (skip for admin)
-        if not is_admin and identifier:
-            identifier_key = self.identifier_key(identifier)
-            id_throttle = session.query(LoginThrottle).filter_by(key=identifier_key).first()
-
-            id_window_expiry = now + timedelta(minutes=self.identifier_policy.window_minutes)
-
-            if not id_throttle:
-                id_throttle = LoginThrottle(
-                    key=identifier_key,
-                    attempts=1,
-                    last_attempt_at=now,
-                    expires_at=id_window_expiry,
-                )
-                session.add(id_throttle)
-            else:
-                # Ensure expires_at is timezone-aware for comparison
-                expires_at = id_throttle.expires_at
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-                if expires_at > now:
-                    # Window still active: increment counter
-                    id_throttle.attempts += 1
-                    id_throttle.last_attempt_at = now
-                else:
-                    # Window expired: reset counter
-                    id_throttle.attempts = 1
-                    id_throttle.last_attempt_at = now
-                    id_throttle.expires_at = id_window_expiry
+        if excess_attempts - 1 >= (
+            math.log2(policy.backoff_max_seconds) - math.log2(policy.backoff_base_seconds)
+        ):
+            return policy.backoff_max_seconds
+        return min(
+            math.ldexp(policy.backoff_base_seconds, excess_attempts - 1),
+            policy.backoff_max_seconds,
+        )

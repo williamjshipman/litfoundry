@@ -3,14 +3,14 @@
 import json
 from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify
 from sqlalchemy import select, text, update
 from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.admin import log_audit_event, require_admin
 from litfoundry.api.errors import ApiError
 from litfoundry.api.middleware import mutating_route
-from litfoundry.api.validation import json_object, string_field
+from litfoundry.api.validation import integer_field, json_object, string_field, string_list_field
 from litfoundry.auth.ad_provider import ActiveDirectoryProvider
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, RefreshToken, User
 from litfoundry.directory import (
@@ -70,8 +70,8 @@ def set_directory_config():
     """Set or update the AD configuration."""
     require_admin()
 
-    data = request.get_json()
-    if not isinstance(data, dict) or not data:
+    data = json_object()
+    if not data:
         raise ApiError("VALIDATION_ERROR", 400, "Request body required")
 
     # Enable/disable is a separate operation, not an edit to a tested revision.
@@ -89,8 +89,43 @@ def set_directory_config():
         if field not in data:
             raise ApiError("VALIDATION_ERROR", 400, f"Missing required field: {field}")
 
+    for field in ("domain_name", "base_dn"):
+        if not string_field(data, field).strip():
+            raise ApiError("VALIDATION_ERROR", 400, f"{field} must not be blank")
+
+    # Nullable fields retain their existing semantics: null/empty optional
+    # identifiers clear the value, an empty password does not overwrite a
+    # stored password, and an empty/null CA bundle clears it.
+    for field in (
+        "netbios_name",
+        "service_account_username",
+        "service_account_password",
+        "ca_bundle_pem",
+    ):
+        if field in data and data[field] is not None:
+            string_field(data, field)
+
+    string_list_field(data, "domain_controllers", allow_empty=False)
+    if "upn_suffixes" in data:
+        string_list_field(data, "upn_suffixes")
+
+    # Bound directory I/O to five minutes per connect/read operation. Minute
+    # intervals use a signed 32-bit range to avoid overflow in storage and
+    # timedelta arithmetic.
+    for field in ("connection_timeout_seconds", "read_timeout_seconds"):
+        if field in data:
+            integer_field(data, field, minimum=1, maximum=300)
+    for field in ("revalidation_interval_minutes", "grace_period_minutes"):
+        if field in data:
+            integer_field(
+                data,
+                field,
+                minimum=0 if field == "grace_period_minutes" else 1,
+                maximum=2**31 - 1,
+            )
+
     # Validate TLS mode
-    if data.get("tls_mode") not in ("ldaps", "starttls"):
+    if string_field(data, "tls_mode") not in ("ldaps", "starttls"):
         raise ApiError("VALIDATION_ERROR", 400, "Invalid TLS mode")
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])

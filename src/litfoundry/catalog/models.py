@@ -66,6 +66,17 @@ class LoginThrottle(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
+class LoginReservation(Base):
+    """A pending sign-in consuming capacity until its outcome is committed."""
+
+    __tablename__ = "login_reservations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    ip_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    identifier_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+
+
 class RefreshToken(Base):
     """Issued refresh token with family tracking for reuse detection."""
 

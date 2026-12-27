@@ -8,6 +8,7 @@ from uuid import uuid4
 from flask import current_app, g, request
 from flask_jwt_extended import JWTManager, create_access_token, create_refresh_token
 from sqlalchemy import select, text
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, scoped_session
 
 from litfoundry.api.errors import ApiError, handle_api_error
@@ -147,7 +148,7 @@ def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> A
             "backoff_base_seconds": 1.0,
             "backoff_max_seconds": 900,
         }
-        settings = AuthSettings(
+        statement = insert(AuthSettings).values(
             id=1,
             password_policy_json='{"min_length": 8}',
             access_token_minutes=15,
@@ -157,8 +158,12 @@ def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> A
             created_at=now,
             updated_at=now,
         )
-        session.add(settings)
+        # Multiple first sign-ins can initialize the singleton concurrently.
+        session.execute(statement.on_conflict_do_nothing(index_elements=[AuthSettings.id]))
         session.commit()
+        settings = session.get(AuthSettings, 1)
+        if settings is None:
+            raise RuntimeError("Authentication settings initialization failed")
     return settings
 
 

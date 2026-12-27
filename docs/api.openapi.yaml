@@ -132,9 +132,24 @@ paths:
       - cookieAuth: []
     put:
       summary: Update authentication settings
+      description: |
+        The optional throttle_policy object accepts only per_ip_max_attempts,
+        per_identifier_max_attempts, ad_per_identifier_max_attempts,
+        window_minutes, backoff_base_seconds and backoff_max_seconds.
+        Attempt counts must be positive integers, window_minutes must be
+        an integer from 1 to 1440, and backoff durations must be finite positive
+        numbers with maximum at least base. Omitted policy fields use defaults.
+        Invalid fields are rejected without changing the saved policy or
+        invalidating existing sessions.
       responses:
         '200':
           description: Updated settings
+        '400':
+          description: Invalid authentication settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Access refused
           content:
@@ -306,9 +321,26 @@ paths:
         Saving a full configuration stores a new disabled directory revision.
         A separate PUT with only enabled true or false changes enablement;
         enabling requires a successful connection test of the current revision.
+        Settings must be a JSON object. Domain name and base DN must be non-blank
+        strings. Domain controllers must be a non-empty array of non-blank strings;
+        UPN suffixes, when provided, must be an array of non-blank strings.
+        Connect and read timeouts must be integers from 1 to 300 seconds,
+        bounding each LDAP connect or read timeout to five minutes. Revalidation interval and
+        grace period must be integers from 1 (0 for grace period) to 2147483647
+        minutes. Zero grace means no outage grace period. Optional identifiers
+        and write-only secret fields accept strings or null; an omitted or empty
+        service-account password preserves the stored password, while null or
+        empty CA bundle clears the custom CA bundle. Invalid settings are rejected
+        before saving or revoking sessions.
       responses:
         '200':
           description: Updated directory configuration
+        '400':
+          description: Invalid configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Access refused
           content:

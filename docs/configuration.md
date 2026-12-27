@@ -377,3 +377,38 @@ can read and update them through GET/PUT `/api/v1/admin/auth-settings`. The
 Set this AD limit below the directory's account lockout threshold. Failed sign-ins consume
 the IP and provider-specific normalized identifier allowances; successful sign-ins clear only
 the authenticated identifier's failures and never consume the shared IP allowance.
+
+Throttle-policy settings accept only these fields: `per_ip_max_attempts`,
+`per_identifier_max_attempts`, `ad_per_identifier_max_attempts`, `window_minutes`,
+`backoff_base_seconds` and `backoff_max_seconds`. Attempt counts and the window
+must be positive integers; backoff durations must be finite positive numbers.
+The failure window cannot exceed 1,440 minutes (24 hours); other values
+cannot exceed 2,147,483,647. The maximum backoff must be at least the base backoff.
+Invalid or unknown fields fail with HTTP 400 without changing
+the saved policy. A partial policy uses defaults for omitted fields.
+For legacy malformed policies, the server keeps valid settings and uses
+defaults for invalid fields, logs a warning, and permits the administrator
+to save a valid policy without silently rewriting stored configuration.
+
+Concurrent sign-ins reserve both IP and identifier capacity in the catalogue
+before password hashing or directory password binds. The short SQLite
+transactions commit before calling the password provider; they do not hold a
+database writer lock across hashing or LDAP network calls. Resolved AD SIDs
+share an identifier reservation across aliases, including newly resolved aliases.
+An in-flight request retains its reservation independently of other successful
+sign-ins. Failures settle the reservation into the corresponding failure
+counters; success releases it and clears only the authenticated identifier's
+completed failures (not pending reservations or shared IP failure history).
+
+A request abandoned by a crashed process retains its reservation conservatively
+for up to 24 hours; this is at least the maximum configurable failure window.
+The server renews the reservation before the directory password bind. A live
+process or host suspended in credential verification for longer than 24 hours
+cannot be safely assumed to have stopped merely because its reservation expired:
+stop such processes before restarting service. The reservation is not a process
+liveness detector.
+
+Catalogue migration 009 adds the pending login reservation table and preserves
+existing login failure counters. Stop all server and worker processes, run
+`litfoundry migrate` against the configured data root, then restart the
+updated services before allowing new authentication requests.

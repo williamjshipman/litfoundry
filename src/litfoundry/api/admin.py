@@ -15,7 +15,7 @@ from litfoundry.api.pagination import parse_offset_pagination
 from litfoundry.api.validation import json_object, require_object, string_field
 from litfoundry.auth.password_policy import minimum_password_length, validate_password
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
-from litfoundry.auth.throttling import DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS
+from litfoundry.auth.throttle_policy import load_throttle_policy, validate_throttle_policy
 from litfoundry.catalog import AuditEvent, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
 
@@ -108,10 +108,7 @@ def get_auth_settings():
                 "password_policy": json.loads(settings.password_policy_json),
                 "access_token_minutes": settings.access_token_minutes,
                 "refresh_token_hours": settings.refresh_token_hours,
-                "throttle_policy": {
-                    "ad_per_identifier_max_attempts": DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
-                    **json.loads(settings.throttle_policy_json),
-                },
+                "throttle_policy": load_throttle_policy(settings.throttle_policy_json),
                 "revision": settings.revision,
             }
         ), 200
@@ -179,14 +176,10 @@ def update_auth_settings():
 
         if "throttle_policy" in data:
             throttle_policy = require_object(data["throttle_policy"], "throttle_policy")
-            if "ad_per_identifier_max_attempts" in throttle_policy:
-                attempts = throttle_policy["ad_per_identifier_max_attempts"]
-                if type(attempts) is not int or attempts < 1:
-                    raise ApiError(
-                        "VALIDATION_ERROR",
-                        400,
-                        "ad_per_identifier_max_attempts must be a positive integer",
-                    )
+            try:
+                validate_throttle_policy(throttle_policy)
+            except ValueError as exc:
+                raise ApiError("VALIDATION_ERROR", 400, str(exc)) from exc
             settings.throttle_policy_json = json.dumps(throttle_policy)
 
         # Bump revision to invalidate sessions
@@ -200,10 +193,7 @@ def update_auth_settings():
                 "password_policy": json.loads(settings.password_policy_json),
                 "access_token_minutes": settings.access_token_minutes,
                 "refresh_token_hours": settings.refresh_token_hours,
-                "throttle_policy": {
-                    "ad_per_identifier_max_attempts": DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
-                    **json.loads(settings.throttle_policy_json),
-                },
+                "throttle_policy": load_throttle_policy(settings.throttle_policy_json),
                 "revision": settings.revision,
             }
         ), 200
