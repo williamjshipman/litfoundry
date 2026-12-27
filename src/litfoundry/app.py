@@ -149,9 +149,15 @@ def create_app(config: dict | None = None) -> Flask:
     if isinstance(trusted_proxies, str):
         trusted_proxies = [ip.strip() for ip in trusted_proxies.split(",") if ip.strip()]
 
-    allowed_hosts = app.config.get("LITFOUNDRY_ALLOWED_HOSTS", "")
+    from litfoundry.config import Config
+
+    allowed_hosts = app.config.get("LITFOUNDRY_ALLOWED_HOSTS", Config.LITFOUNDRY_ALLOWED_HOSTS)
     if isinstance(allowed_hosts, str):
         allowed_hosts = [host.strip() for host in allowed_hosts.split(",") if host.strip()]
+
+    if not allowed_hosts:
+        allowed_hosts = Config.LITFOUNDRY_ALLOWED_HOSTS.split(",")
+    app.config["LITFOUNDRY_ALLOWED_HOSTS"] = ",".join(allowed_hosts)
 
     # Parse CORS origins from config
     cors_origins = app.config.get("LITFOUNDRY_CORS_ORIGINS", "")

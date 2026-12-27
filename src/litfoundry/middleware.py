@@ -1,6 +1,49 @@
 """Middleware and request hooks."""
 
+import json
+import logging
+import re
+import uuid
+from ipaddress import IPv6Address
+from urllib.parse import urlsplit
+
 from flask import abort, current_app, request
+from werkzeug.wrappers import Response
+
+from litfoundry.api.errors import ApiError
+from litfoundry.config import Config
+
+logger = logging.getLogger(__name__)
+
+
+def _host_name(authority: str) -> str | None:
+    """Return a normalized hostname from a valid HTTP Host authority."""
+    if not re.fullmatch(
+        r"(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::[0-9]+)?",
+        authority,
+        flags=re.ASCII | re.IGNORECASE,
+    ):
+        return None
+    try:
+        parsed = urlsplit(f"//{authority}")
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            return None
+        hostname = parsed.hostname
+        if hostname is not None and ":" in hostname:
+            return str(IPv6Address(hostname))
+        return hostname
+    except ValueError:
+        return None
+
+
+def _configured_host_name(host: str) -> str:
+    """Normalize either a hostname or bracketed/unbracketed IPv6 literal."""
+    if not host.startswith("[") and host.count(":") > 1:
+        host = f"[{host}]"
+    name = _host_name(host)
+    if name is None:
+        raise ValueError("Invalid host in LITFOUNDRY_ALLOWED_HOSTS")
+    return name
 
 
 def setup_middleware(app, trusted_proxies=None, host_allowlist=None, cors_origins=None):
@@ -8,13 +51,11 @@ def setup_middleware(app, trusted_proxies=None, host_allowlist=None, cors_origin
 
     Args:
         app: Flask application instance
-        trusted_proxies: List of trusted proxy IP addresses. ProxyFix will only
-                        trust X-Forwarded-* headers from these IPs (or via IPv6
-                        prefix validation). If None/empty, ProxyFix trusts based
-                        on hop count (1 hop by default), which is unsafe for
-                        untrusted networks.
-        host_allowlist: List of allowed Host header values (if None or empty,
-                       all hosts are allowed)
+        trusted_proxies: List of trusted proxy IP addresses. ProxyFix only
+                        trusts X-Forwarded-* headers from these IPs. If None
+                        or empty, forwarded headers are ignored.
+        host_allowlist: List of allowed hostnames/IPs (if None or empty,
+                       only default loopback hosts are allowed)
         cors_origins: List of allowed CORS origins (if None or empty,
                      CORS is disabled)
 
@@ -34,11 +75,9 @@ def setup_middleware(app, trusted_proxies=None, host_allowlist=None, cors_origin
     else:
         app.config["TRUSTED_PROXIES"] = None
 
-    # Store host allowlist in app config for use in before_request
-    if host_allowlist:
-        app.config["HOST_ALLOWLIST"] = set(host_allowlist)
-    else:
-        app.config["HOST_ALLOWLIST"] = None
+    # Empty allowlists fall back to loopback; never trust arbitrary hosts.
+    hosts = host_allowlist or Config.LITFOUNDRY_ALLOWED_HOSTS.split(",")
+    app.config["HOST_ALLOWLIST"] = {_configured_host_name(host) for host in hosts}
 
     # Apply middleware in this order (innermost to outermost in WSGI chain):
     # 1. _CaptureRemoteAddrMiddleware - captures original REMOTE_ADDR FIRST
@@ -120,16 +159,28 @@ class _CaptureRemoteAddrMiddleware:
         trusted_proxies = self.app_config.get("TRUSTED_PROXIES")
         if trusted_proxies is not None:
             if original_remote_addr not in trusted_proxies:
-                # Untrusted peer - reject immediately
-                # Return a 403 Forbidden response
-                status = "403 Forbidden"
-                headers = [("Content-Type", "text/html; charset=utf-8")]
-                start_response(status, headers)
-                error_msg = (
-                    f"Untrusted proxy IP: {original_remote_addr} (not in trusted proxies list)"
-                )
-                html = f"<html><body><h1>403 Forbidden</h1><p>{error_msg}</p></body></html>"
-                return [html.encode("utf-8")]
+                # Flask request hooks have not run yet. Build the same API
+                # error envelope and correlate the rejection with the log.
+                request_id = str(uuid.uuid4())
+                logger.warning("Untrusted proxy rejected", extra={"request_id": request_id})
+                path = environ.get("PATH_INFO", "")
+                if path == "/api" or path.startswith("/api/"):
+                    error = ApiError("FORBIDDEN", 403, "Access forbidden")
+                    response = Response(
+                        json.dumps(error.to_dict(request_id)),
+                        status=403,
+                        content_type="application/json",
+                    )
+                else:
+                    response = Response(
+                        "<html><body><h1>403 Forbidden</h1></body></html>",
+                        status=403,
+                        content_type="text/html; charset=utf-8",
+                    )
+                response.headers["X-Request-ID"] = request_id
+                response.headers["X-Content-Type-Options"] = "nosniff"
+                response.headers["Cache-Control"] = "no-store"
+                return response(environ, start_response)
 
         # Peer is trusted (or no proxy trust configured) - proceed
         return self.app(environ, start_response)
@@ -147,9 +198,7 @@ def before_request_handler() -> None:
     # so if we reach here, the connection is either from a trusted proxy or
     # no proxy trust is configured.
 
-    # Check host allowlist if configured
-    host_allowlist = current_app.config.get("HOST_ALLOWLIST")
-    if host_allowlist:
-        host_header = request.host.split(":")[0]  # Extract hostname without port
-        if host_header not in host_allowlist:
-            abort(400, "Invalid Host header")
+    # Match normalized hostnames exactly, ignoring the request port.
+    host_allowlist = current_app.config["HOST_ALLOWLIST"]
+    if _host_name(request.host) not in host_allowlist:
+        abort(400, "Invalid Host header")

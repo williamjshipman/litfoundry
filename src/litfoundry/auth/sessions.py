@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, scoped_session
 
 from litfoundry.api.errors import ApiError, handle_api_error
+from litfoundry.auth.throttling import DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS
 from litfoundry.catalog import AuthSettings, DirectoryConfig, RefreshToken, User
 
 
@@ -141,6 +142,7 @@ def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> A
         throttle_policy = {
             "per_ip_max_attempts": 10,
             "per_identifier_max_attempts": 5,
+            "ad_per_identifier_max_attempts": DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
             "window_minutes": 15,
             "backoff_base_seconds": 1.0,
             "backoff_max_seconds": 900,

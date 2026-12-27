@@ -7,12 +7,15 @@ from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
+import pytest
+from click.testing import CliRunner
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from litfoundry.catalog import User, create_catalog_engine, run_alembic_upgrade
 from litfoundry.jobs.queue import MAX_RUNNING_JOBS_GLOBAL, MAX_RUNNING_JOBS_PER_USER, JobQueue
 from litfoundry.jobs.types import JobStatus
+from litfoundry.jobs.worker import Worker
 from tests.conftest import create_test_project
 
 
@@ -350,3 +353,63 @@ def test_concurrent_claims_skip_requester_that_reaches_limit():
     finally:
         engine.dispose()
         tmpdir.cleanup()
+
+
+def test_worker_cli_uses_configured_concurrency_limits(tmp_path, monkeypatch):
+    """The actual CLI constructs workers sharing custom limits in migrated SQLite."""
+    from litfoundry.cli import main
+
+    monkeypatch.setenv("LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL", "2")
+    monkeypatch.setenv("LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER", "1")
+    catalog_path = tmp_path / "catalog.sqlite"
+    run_alembic_upgrade(catalog_path, target_revision="head")
+    engine = create_catalog_engine(catalog_path)
+    try:
+        user_a = create_test_user(engine, "first")
+        user_b = create_test_user(engine, "second")
+        user_c = create_test_user(engine, "third")
+        queue = JobQueue(engine)
+        first = queue.enqueue("test", user_a, priority=100)
+        blocked = queue.enqueue("test", user_a, priority=90)
+        other = queue.enqueue("test", user_b, priority=80)
+        waiting = queue.enqueue("test", user_c, priority=70)
+
+        # Exercise the actual worker startup and real claim transaction; replace
+        # only its normally infinite run loop with a single claim.
+        claimed = []
+        workers = []
+
+        def claim_once(worker):
+            workers.append(worker)
+            claimed.append(worker.queue.claim())
+
+        monkeypatch.setattr(Worker, "run", claim_once)
+        runner = CliRunner()
+        for _ in range(3):
+            result = runner.invoke(main, ["worker", "--data-root", str(tmp_path)])
+            assert result.exit_code == 0, result.output
+        assert [job.id if job else None for job in claimed] == [first, other, None]
+        assert queue.get_job(blocked).status == JobStatus.QUEUED
+        assert queue.get_job(waiting).status == JobStatus.QUEUED
+        workers[0].queue.mark_completed(first)
+        assert workers[2].queue.claim().id == blocked
+        workers[1].queue.mark_completed(other)
+        assert workers[2].queue.claim().id == waiting
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("variable", [
+    "LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL", "LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER"
+])
+@pytest.mark.parametrize("value", ["", "abc", "0", "-1", "1.5", str(2**63)])
+def test_worker_cli_rejects_invalid_job_limits(tmp_path, monkeypatch, variable, value):
+    """Invalid deployment configuration must not silently disable enforcement."""
+    from litfoundry.cli import main
+
+    monkeypatch.setenv(variable, value)
+    run_alembic_upgrade(tmp_path / "catalog.sqlite", target_revision="head")
+    result = CliRunner().invoke(main, ["worker", "--data-root", str(tmp_path)])
+    assert result.exit_code != 0, result.output
+    assert variable in result.output
+    assert "positive integer" in result.output

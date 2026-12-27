@@ -2,6 +2,7 @@ r"""Active Directory authentication provider."""
 
 import json
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
@@ -27,6 +28,10 @@ class ActiveDirectoryProvider:
 
     # Minimum time to equalize failed attempts (prevent timing attacks)
     MIN_ATTEMPT_TIME_SECONDS = 0.5
+
+    def __init__(self, before_user_bind: Callable[[str], bool] | None = None):
+        """Initialize an optional resolved-SID admission check for user binds."""
+        self.before_user_bind = before_user_bind
 
     @property
     def provider_name(self) -> str:
@@ -126,6 +131,12 @@ class ActiveDirectoryProvider:
                 self._pad_timing(start_time)
                 return None
 
+            # The stable SID may be known under an alias not yet in our catalogue.
+            # Never verify that user's password until the caller admits this SID.
+            if self.before_user_bind is not None and not self.before_user_bind(sid):
+                self._pad_timing(start_time)
+                return None
+
             # Load the user
             user = session.query(User).filter_by(id=binding.user_id).first()
             if not user or not user.active:
@@ -186,8 +197,8 @@ class ActiveDirectoryProvider:
             raise ValueError("Password changes are not allowed for Active Directory users")
 
     @staticmethod
-    def build_search_filter(identifier: str, config: "DirectoryConfig") -> Optional[str]:
-        r"""Validate a configured-domain identifier and escape its LDAP filter value."""
+    def parse_identifier(identifier: str, config: "DirectoryConfig") -> tuple[str, str, str] | None:
+        """Validate an identifier and return account portion, LDAP attribute and value."""
         if not identifier or identifier != identifier.strip():
             return None
 
@@ -226,6 +237,15 @@ class ActiveDirectoryProvider:
         if not account or account != account.strip() or account.casefold() == "admin":
             return None
 
+        return account, attribute, value
+
+    @staticmethod
+    def build_search_filter(identifier: str, config: "DirectoryConfig") -> Optional[str]:
+        """Validate a configured-domain identifier and escape its LDAP filter value."""
+        parsed = ActiveDirectoryProvider.parse_identifier(identifier, config)
+        if parsed is None:
+            return None
+        _, attribute, value = parsed
         return f"({attribute}={DirectoryClient.escape_filter_value(value)})"
 
     def _extract_sid(self, sid_value) -> Optional[str]:

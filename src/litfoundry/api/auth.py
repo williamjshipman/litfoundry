@@ -6,20 +6,38 @@ from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import text
-from sqlalchemy.orm import Session, scoped_session
+from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
-from litfoundry.auth import LocalProvider, create_user_with_password
+from litfoundry.api.validation import json_object, string_field
+from litfoundry.auth import ActiveDirectoryProvider, LocalProvider, create_user_with_password
 from litfoundry.auth.bootstrap import (
     delete_bootstrap_token_file,
     is_bootstrap_token_expired,
     verify_bootstrap_token,
 )
 from litfoundry.auth.password_policy import validate_password
-from litfoundry.auth.sessions import create_token_pair, rotate_refresh_token
-from litfoundry.auth.throttling import LoginThrottler, ThrottlingPolicy
-from litfoundry.catalog import AuditEvent, AuthSettings, BootstrapToken, RefreshToken, User
+from litfoundry.auth.sessions import (
+    create_token_pair,
+    get_or_create_auth_settings,
+    rotate_refresh_token,
+)
+from litfoundry.auth.throttling import (
+    DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
+    LoginThrottler,
+    ThrottleResult,
+    ThrottlingPolicy,
+)
+from litfoundry.catalog import (
+    AuditEvent,
+    AuthSettings,
+    BootstrapToken,
+    DirectoryConfig,
+    DirectoryIdentityBinding,
+    RefreshToken,
+    User,
+)
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
 setup_bp = Blueprint("setup", __name__, url_prefix="/api/v1/setup")
@@ -28,36 +46,6 @@ setup_bp = Blueprint("setup", __name__, url_prefix="/api/v1/setup")
 def check_admin_exists(session) -> bool:
     """Check if an admin user already exists."""
     return session.query(User).filter_by(role="admin").first() is not None
-
-
-def get_or_create_auth_settings(session: Session | scoped_session[Session]) -> AuthSettings:
-    """Get or create the single auth_settings row."""
-    settings = session.query(AuthSettings).filter_by(id=1).first()
-    if not settings:
-        # Create default auth settings
-        now = datetime.now(timezone.utc)
-        # Default throttling policy: 10 attempts per IP per 15 minutes, 5 per username per 15
-        # minutes
-        throttle_policy = {
-            "per_ip_max_attempts": 10,
-            "per_identifier_max_attempts": 5,
-            "window_minutes": 15,
-            "backoff_base_seconds": 1.0,
-            "backoff_max_seconds": 900,  # 15 minutes
-        }
-        settings = AuthSettings(
-            id=1,
-            password_policy_json='{"min_length": 8}',
-            access_token_minutes=15,
-            refresh_token_hours=7 * 24,
-            throttle_policy_json=json.dumps(throttle_policy),
-            revision=1,
-            created_at=now,
-            updated_at=now,
-        )
-        session.add(settings)
-        session.commit()
-    return settings
 
 
 @setup_bp.route("/status", methods=["GET"])
@@ -100,9 +88,9 @@ def setup_admin():
             raise ApiError(code="FORBIDDEN", status=403, message="Setup already complete")
 
         # Get request data
-        data = request.get_json() or {}
-        token = data.get("token", "").strip()
-        password = data.get("password", "")
+        data = json_object()
+        token = string_field(data, "token").strip()
+        password = string_field(data, "password")
 
         if not token:
             raise ApiError(code="VALIDATION_ERROR", status=400, message="Bootstrap token required")
@@ -183,10 +171,10 @@ def login():
     """
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        data = request.get_json() or {}
-        username = data.get("username", "").strip()
-        password = data.get("password", "")
-        provider_name = data.get("provider", "local").strip()
+        data = json_object()
+        username = string_field(data, "username").strip()
+        password = string_field(data, "password")
+        provider_name = string_field(data, "provider", "local").strip()
 
         # Only trust the peer address or an address rewritten by the trusted proxy middleware.
         client_ip = request.remote_addr or "unknown"
@@ -217,7 +205,9 @@ def login():
 
         # For AD throttling, use 3 per identifier per 15 minutes
         ad_identifier_policy = ThrottlingPolicy(
-            max_attempts=3,
+            max_attempts=throttle_policy_dict.get(
+                "ad_per_identifier_max_attempts", DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS
+            ),
             window_minutes=15,
             backoff_base_seconds=throttle_policy_dict.get("backoff_base_seconds", 1.0),
             backoff_max_seconds=throttle_policy_dict.get("backoff_max_seconds", 900),
@@ -231,21 +221,53 @@ def login():
         )
 
         throttler = LoginThrottler(ip_policy, identifier_policy)
-        ad_throttler = LoginThrottler(ip_policy, ad_identifier_policy)
+        ad_throttler = LoginThrottler(ip_policy, ad_identifier_policy, provider="ad")
 
         # Check if admin account exists and if this is an admin login
         admin_user = db_session.query(User).filter_by(role="admin").first()
         is_admin_account = (
-            admin_user and admin_user.username.lower().strip() == username.lower().strip()
+            provider_name == "local"
+            and admin_user is not None
+            and admin_user.username.lower() == username.lower()
         )
 
-        # Check throttle (admin only checks per-IP, regular users check both)
-        # Use AD throttler if provider is AD
+        # Known AD aliases share a stable SID-keyed allowance, including UPNs
+        # whose local part differs from sAMAccountName. Unknown identifiers use
+        # a normalized name until LDAP resolves the provisioned SID.
+        throttle_identifier = username
+        if provider_name == "active_directory":
+            ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
+            if not ad_config or not ad_config.enabled:
+                raise ApiError(
+                    code="AUTH_PROVIDER_DISABLED",
+                    status=403,
+                    message="Active Directory authentication is not available",
+                )
+            throttle_identifier = f"name:{username}"
+            parsed = ActiveDirectoryProvider.parse_identifier(username, ad_config)
+            if parsed is not None:
+                account, attribute, value = parsed
+                throttle_identifier = f"name:{account.casefold()}"
+                binding = None
+                if attribute == "userPrincipalName":
+                    binding = (
+                        db_session.query(DirectoryIdentityBinding)
+                        .filter_by(upn_normalized=value.lower())
+                        .first()
+                    )
+                if binding is None:
+                    binding = (
+                        db_session.query(DirectoryIdentityBinding)
+                        .filter_by(samaccountname_normalized=account.lower())
+                        .first()
+                    )
+                if binding is not None:
+                    throttle_identifier = f"sid:{binding.sid}"
+
         active_throttler = ad_throttler if provider_name == "active_directory" else throttler
         throttle_check = active_throttler.check_throttle(
-            db_session, client_ip, identifier=username, is_admin=is_admin_account
+            db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
         )
-
         if throttle_check["throttled"]:
             raise ApiError(
                 code="AUTH_THROTTLED",
@@ -254,58 +276,61 @@ def login():
                 details={"retry_after_seconds": throttle_check["retry_after_seconds"]},
             )
 
-        # Select provider and verify credentials
+        # If AD alias metadata is stale, recheck the actual SID after the service
+        # lookup but before the user-password bind; a renamed alias must not
+        # grant extra password attempts. Known aliases are blocked above,
+        # without contacting LDAP at all.
+        resolved_throttle: ThrottleResult | None = None
+
+        def admit_resolved_sid(sid: str) -> bool:
+            nonlocal throttle_identifier, resolved_throttle
+            key = f"sid:{sid}"
+            if key == throttle_identifier:
+                return True
+            throttle_identifier = key
+            resolved_throttle = active_throttler.check_throttle(
+                db_session, client_ip, identifier=key
+            )
+            return not resolved_throttle["throttled"]
+
+        provider: ActiveDirectoryProvider | LocalProvider
         if provider_name == "active_directory":
-            from litfoundry.auth import ActiveDirectoryProvider
-            from litfoundry.catalog import DirectoryConfig
-
-            # Check if AD is enabled
-            ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
-            if not ad_config or not ad_config.enabled:
-                raise ApiError(
-                    code="AUTH_PROVIDER_DISABLED",
-                    status=403,
-                    message="Active Directory authentication is not available",
-                )
-
-            provider = ActiveDirectoryProvider()
+            provider = ActiveDirectoryProvider(before_user_bind=admit_resolved_sid)
         else:
             provider = LocalProvider()
-
-        # Verify credentials
         user = provider.verify_credentials(username, password, db_session)
+        if resolved_throttle is not None and resolved_throttle["throttled"]:
+            raise ApiError(
+                code="AUTH_THROTTLED",
+                status=429,
+                message="Too many login attempts. Please try again later.",
+                details={"retry_after_seconds": resolved_throttle["retry_after_seconds"]},
+            )
 
-        # Always record the attempt, even on failure (for throttling)
-        active_throttler.record_attempt(
-            db_session, client_ip, identifier=username, is_admin=is_admin_account
-        )
-
-        if not user:
-            db_session.commit()  # Commit the throttle recording
-            # Return generic error message (same for AD and local)
-            if provider_name == "active_directory":
-                # Could be disabled account, locked account, or wrong password
-                # Return generic error to avoid enumeration
-                raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
-            else:
-                raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
-
-        # Trust only the provider's verified immutable user identity.
-        if user.account_type != provider_name:
-            raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
-
-        # Update last login
-        user.last_login_at = datetime.now(timezone.utc)
-        db_session.add(user)
-        db_session.commit()
+        # Only failed sign-ins consume the IP and identifier allowances.
+        if not user or user.account_type != provider_name:
+            active_throttler.record_attempt(
+                db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
+            )
+            db_session.commit()
+            raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid credentials")
 
         # A successful directory bind is verified domain contact. Persist it
         # alongside the directory revision used in the token claims.
         if provider_name == "active_directory":
             ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
             if ad_config is None or not ad_config.enabled:
-                raise ApiError(code="FORBIDDEN", status=403, message="Invalid credentials")
+                active_throttler.record_attempt(
+                    db_session, client_ip, identifier=throttle_identifier, is_admin=is_admin_account
+                )
+                db_session.commit()
+                raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid credentials")
             ad_config.last_directory_success_at = datetime.now(timezone.utc)
+
+        active_throttler.reset_identifier(db_session, throttle_identifier, is_admin_account)
+        user.last_login_at = datetime.now(timezone.utc)
+        db_session.add(user)
+        db_session.commit()
 
         from flask_jwt_extended import set_access_cookies, set_refresh_cookies
 

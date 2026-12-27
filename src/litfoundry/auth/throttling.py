@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from litfoundry.catalog import LoginThrottle
 
+DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS = 3
+
 
 class ThrottleResult(TypedDict):
     """Result of a login throttle check."""
@@ -64,16 +66,33 @@ class ThrottlingPolicy:
 class LoginThrottler:
     """Manages login throttling with sliding window and exponential backoff."""
 
-    def __init__(self, ip_policy: ThrottlingPolicy, identifier_policy: ThrottlingPolicy):
+    def __init__(
+        self,
+        ip_policy: ThrottlingPolicy,
+        identifier_policy: ThrottlingPolicy,
+        provider: str = "local",
+    ):
         """Initialize throttler with separate policies for IP and identifier.
 
         Args:
             ip_policy: Policy for per-IP throttling
             identifier_policy: Policy for per-identifier (username) throttling
+            provider: Namespace for provider-specific identifier counters
 
         """
         self.ip_policy = ip_policy
         self.identifier_policy = identifier_policy
+        self.provider = provider
+
+    def identifier_key(self, identifier: str) -> str:
+        """Return the normalized provider-specific throttle key."""
+        normalized = identifier.lower() if self.provider == "local" else identifier.casefold()
+        return f"id:{self.provider}:{normalized.strip()}"
+
+    def reset_identifier(self, session: Session, identifier: str, is_admin: bool = False) -> None:
+        """Clear only the authenticated identifier; retain shared-IP failure history."""
+        if not is_admin:
+            session.query(LoginThrottle).filter_by(key=self.identifier_key(identifier)).delete()
 
     def calculate_backoff_seconds(self, attempts: int, policy: ThrottlingPolicy) -> float:
         """Calculate exponential backoff based on attempt count.
@@ -145,7 +164,7 @@ class LoginThrottler:
 
         # Check per-identifier throttle (skip for admin)
         if not is_admin and identifier:
-            identifier_key = f"id:local:{identifier.lower().strip()}"
+            identifier_key = self.identifier_key(identifier)
             id_throttle = session.query(LoginThrottle).filter_by(key=identifier_key).first()
 
             id_attempts = 0
@@ -218,7 +237,7 @@ class LoginThrottler:
 
         # Update per-identifier throttle (skip for admin)
         if not is_admin and identifier:
-            identifier_key = f"id:local:{identifier.lower().strip()}"
+            identifier_key = self.identifier_key(identifier)
             id_throttle = session.query(LoginThrottle).filter_by(key=identifier_key).first()
 
             id_window_expiry = now + timedelta(minutes=self.identifier_policy.window_minutes)

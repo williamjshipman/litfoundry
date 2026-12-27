@@ -102,6 +102,8 @@ LITFOUNDRY_TRUSTED_PROXIES=192.168.1.50
 
 **Details:**
 - Requests with a `Host` header not in this list are rejected with HTTP 400 (Bad Request)
+- If the list is unset or empty, only the default loopback hostnames are allowed; there is no accept-all mode
+- Hostnames are compared case-insensitively, ignoring the request port; IPv6 literals can be explicitly allowlisted as `::1` or `[::1]`
 - Used to prevent host header injection attacks
 - Should include the hostname used by clients and the reverse proxy
 
@@ -156,6 +158,21 @@ LITFOUNDRY_CORS_ORIGINS=http://localhost:3000,http://localhost:8080
 **Example:**
 ```
 LITFOUNDRY_CATALOG_PATH=/var/lib/litfoundry/catalog.sqlite
+```
+
+### LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL and LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER
+
+**Type:** Positive integers
+**Defaults:** `20` globally, `5` per user
+
+**Purpose:** Maximum concurrently running or cancelling background jobs, across all workers and for each user. Jobs exceeding either bound remain queued until capacity is available. A user cannot consume another user's available capacity merely by queuing higher-priority jobs while saturated.
+
+Set these environment variables consistently for all worker processes in a deployment. Restart workers after changing the settings. Invalid values (including zero, negative, blank or non-integer values) cause worker startup to fail with a configuration error rather than silently ignoring the limit.
+
+**Example:**
+```
+LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL=8
+LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER=2
 ```
 
 ## Platform-Specific Setup
@@ -349,3 +366,14 @@ Exits with code 0 if healthy, non-zero if there are issues. Checks:
 
 - See `packaging/caddy/Caddyfile.example` for reverse proxy configuration
 - See `openspec/changes/m1-platform-foundation/design.md` for architectural rationale
+
+
+## Authentication throttling
+
+Authentication settings are stored in the catalogue, not in environment variables. An administrator
+can read and update them through GET/PUT `/api/v1/admin/auth-settings`. The
+`throttle_policy` object supports `ad_per_identifier_max_attempts` (default 3 failures per
+15 minutes), in addition to the existing shared IP and local identifier limits.
+Set this AD limit below the directory's account lockout threshold. Failed sign-ins consume
+the IP and provider-specific normalized identifier allowances; successful sign-ins clear only
+the authenticated identifier's failures and never consume the shared IP allowance.

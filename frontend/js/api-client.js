@@ -98,6 +98,10 @@ export class ApiClient {
       (response) => response,
       async (error) => {
         const config = error.config;
+        // Login failures are credentials errors, never expired-session errors.
+        if (config?.url?.split('?')[0] === '/auth/login') {
+          throw this.parseError(error);
+        }
         if (!config?._skipAuthRefresh && error.response?.status === 403 &&
             error.response?.data?.details?.detail === 'PASSWORD_CHANGE_REQUIRED' &&
             window.location.pathname !== '/password-change') {

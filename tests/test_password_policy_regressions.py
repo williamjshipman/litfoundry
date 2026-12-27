@@ -66,7 +66,7 @@ def test_password_policy_and_exact_local_create_reset_change(app, client, admin_
     )
     assert login(app.test_client(), "exactuser", changed).status_code == 200
     invalid = login(app.test_client(), "exactuser", changed.strip())
-    assert invalid.status_code == 403 and invalid.json["message"] == "Invalid credentials"
+    assert invalid.status_code == 401 and invalid.json["message"] == "Invalid credentials"
     reset_path = f"/api/v1/admin/users/{uid}/reset-password"
     assert (
         client.post(reset_path, json={"password": "Short123"}, headers=headers(client)).status_code

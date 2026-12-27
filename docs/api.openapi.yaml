@@ -388,6 +388,12 @@ paths:
       responses:
         '200':
           description: Authenticated user and JWT cookies
+        '400':
+          description: Invalid login body or fields (VALIDATION_ERROR)
+        '401':
+          description: Generic invalid credentials (UNAUTHENTICATED)
+        '403':
+          description: Disabled identity provider (AUTH_PROVIDER_DISABLED) or rejected origin
         '429':
           description: Authentication throttled
           headers:

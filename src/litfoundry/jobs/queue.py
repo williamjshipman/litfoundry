@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -31,9 +32,23 @@ LEASE_DURATION_SECONDS = 60  # Leases last 60 seconds
 HEARTBEAT_INTERVAL_SECONDS = 10  # Heartbeat every 10 seconds
 DRAIN_TIMEOUT_SECONDS = 120  # Wait max 120 seconds for active writers to drain
 
-# Concurrency limits
+# Default concurrency limits (overridable through deployment settings)
 MAX_RUNNING_JOBS_GLOBAL = 20  # Maximum jobs running across all users
 MAX_RUNNING_JOBS_PER_USER = 5  # Maximum jobs running per user
+
+
+def _configured_limit(name: str, default: int) -> int:
+    """Read a positive, SQLite-compatible job capacity from the environment."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if not 0 < value <= 2**63 - 1:
+        raise ValueError(f"{name} must be a positive integer no greater than {2**63 - 1}")
+    return value
 
 
 class JobCancelled(Exception):  # noqa: N818 (preserve exception API)
@@ -213,6 +228,12 @@ class JobQueue:
         """
         self.catalog_engine = catalog_engine
         self.worker_id = worker_id or str(uuid4())
+        self.max_running_jobs_global = _configured_limit(
+            "LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL", MAX_RUNNING_JOBS_GLOBAL
+        )
+        self.max_running_jobs_per_user = _configured_limit(
+            "LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER", MAX_RUNNING_JOBS_PER_USER
+        )
         self._job_handlers: Dict[str, Callable] = {}
         self._job_required_roles: Dict[str, AccessLevel] = {}
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -344,7 +365,7 @@ class JobQueue:
             result = conn.execute(
                 text("SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')"),
             )
-            if int(result.scalar_one()) >= MAX_RUNNING_JOBS_GLOBAL:
+            if int(result.scalar_one()) >= self.max_running_jobs_global:
                 return None
 
             # Only rank jobs whose requesters have capacity. Saturated users
@@ -389,7 +410,7 @@ class JobQueue:
                 {
                     "queued_status": JobStatus.QUEUED.value,
                     "now": now,
-                    "per_user_limit": MAX_RUNNING_JOBS_PER_USER,
+                    "per_user_limit": self.max_running_jobs_per_user,
                 },
             )
             next_job_row = result.fetchone()
@@ -1109,43 +1130,6 @@ class JobQueue:
             if str(e) == "PROJECT_BUSY":
                 raise
             raise
-
-    def _check_concurrency_limits(self, user_id: str) -> bool:
-        """Check if a user has exceeded concurrency limits.
-
-        Returns:
-            True if limits allow a new job, False if limits exceeded
-
-        """
-        with self.catalog_engine.connect() as conn:
-            # Check global limit
-            result = conn.execute(
-                text("SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancelling')"),
-            )
-            global_running = int(result.scalar_one())
-            if global_running >= MAX_RUNNING_JOBS_GLOBAL:
-                logger.warning(
-                    f"Global concurrency limit reached ({global_running}/{MAX_RUNNING_JOBS_GLOBAL})"
-                )
-                return False
-
-            # Check per-user limit
-            result = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM jobs WHERE user_id = :user_id "
-                    "AND status IN ('running','cancelling')"
-                ),
-                {"user_id": user_id},
-            )
-            user_running = int(result.scalar_one())
-            if user_running >= MAX_RUNNING_JOBS_PER_USER:
-                logger.warning(
-                    f"User {user_id} concurrency limit reached "
-                    f"({user_running}/{MAX_RUNNING_JOBS_PER_USER})"
-                )
-                return False
-
-            return True
 
     def get_running_jobs_count(self, user_id: Optional[str] = None) -> int:
         """Get the number of running jobs globally or for a user.

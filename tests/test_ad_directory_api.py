@@ -255,7 +255,7 @@ def test_invalid_ad_identifiers_never_contact_directory(
         "/api/v1/auth/login",
         json={"provider": "active_directory", "username": identifier, "password": "directory-pass"},
     )
-    assert response.status_code == 403, response.json
+    assert response.status_code == 401, response.json
     assert calls == []
 
 
@@ -269,3 +269,138 @@ def test_ad_domain_account_filter_escapes_only_account(app, client, admin_user_l
     )
     assert response.status_code == 200, response.json  # synthetic LDAP response
     assert calls[-1][2]["search_filter"] == r"(sAMAccountName=jane\2a\29\28objectClass=\2a)"
+
+
+@pytest.mark.parametrize("limit", [3, 2])
+def test_ad_alias_throttle_separate_from_local(
+    app, client, admin_user_local, ldap, monkeypatch, limit
+):
+    """AD aliases share failure limits while local users remain separate."""
+    from uuid import uuid4
+
+    from litfoundry.auth import create_user_with_password
+
+    calls, _ = ldap
+    assert client.put(PATH, json=CONFIG, headers=headers(client)).status_code == 200
+    assert client.post(PATH + "/test", headers=headers(client)).status_code == 200
+    assert client.put(PATH, json={"enabled": True}, headers=headers(client)).status_code == 200
+    found = client.post(
+        PATH + "/resolve-user", json={"identifier": "jane"}, headers=headers(client)
+    )
+    assert found.status_code == 200
+    created = client.post(
+        "/api/v1/admin/users",
+        json={
+            "account_type": "active_directory",
+            "sid": SID,
+            "samaccountname": "jane",
+            "upn": "different@example.test",
+        },
+        headers=headers(client),
+    )
+    assert created.status_code == 201, created.json
+    if limit == 2:
+        policy = client.get("/api/v1/admin/auth-settings").json["throttle_policy"]
+        policy["ad_per_identifier_max_attempts"] = limit
+        updated = client.put(
+            "/api/v1/admin/auth-settings", json={"throttle_policy": policy}, headers=headers(client)
+        )
+        assert updated.status_code == 200, updated.json
+        assert updated.json["throttle_policy"]["ad_per_identifier_max_attempts"] == limit
+    with app.config["DB_SESSION_FACTORY"].session_factory.begin() as session:
+        session.add(
+            create_user_with_password(str(uuid4()), "jane", "LocalPass123", account_type="local")
+        )
+    binds = []
+
+    def bind(self, dn, password):
+        binds.append(dn)
+        return password == "correct"
+
+    monkeypatch.setattr(DirectoryClient, "bind_as_user", bind)
+    ad = app.test_client()
+
+    # Valid AD credentials can be used repeatedly without consuming limits.
+    for _ in range(4):
+        assert (
+            ad.post(
+                "/api/v1/auth/login",
+                json={"provider": "active_directory", "username": "jane", "password": "correct"},
+            ).status_code
+            == 200
+        )
+    forms = ["jane", "EXAMPLE\\JaNe", "different@example.test"]
+    # A success resets the identifier allowance, including attempts made using aliases.
+    assert (
+        ad.post(
+            "/api/v1/auth/login",
+            json={"provider": "active_directory", "username": forms[0], "password": "wrong"},
+        ).status_code
+        == 401
+    )
+    assert (
+        ad.post(
+            "/api/v1/auth/login",
+            json={"provider": "active_directory", "username": forms[2], "password": "correct"},
+        ).status_code
+        == 200
+    )
+    for name in forms[:limit]:
+        result = ad.post(
+            "/api/v1/auth/login",
+            json={"provider": "active_directory", "username": name, "password": "wrong"},
+        )
+        assert result.status_code == 401, result.json
+        assert result.json["code"] == "UNAUTHENTICATED"
+    calls.clear()
+    for name in forms + ["jane@example.test"]:
+        result = ad.post(
+            "/api/v1/auth/login",
+            json={"provider": "active_directory", "username": name, "password": "correct"},
+        )
+        assert result.status_code == 429, result.json
+        assert result.json["code"] == "AUTH_THROTTLED"
+    assert not calls
+    # The directory can rename an account while catalogue alias metadata is stale.
+    # A lookup may be necessary to resolve a new alias, but the SID check must
+    # stop it before any additional password bind.
+    binds.clear()
+    stale = ad.post(
+        "/api/v1/auth/login",
+        json={
+            "provider": "active_directory",
+            "username": "renamed@example.test",
+            "password": "wrong",
+        },
+    )
+    assert stale.status_code == 429, stale.json
+    assert stale.json["code"] == "AUTH_THROTTLED"
+    assert len(calls) == 1
+    assert binds == []
+    assert (
+        ad.post(
+            "/api/v1/auth/login", json={"username": "jane", "password": "LocalPass123"}
+        ).status_code
+        == 200
+    )
+
+
+def test_legacy_auth_settings_expose_effective_ad_limit(app, client, admin_user_local):
+    """Existing catalogue settings without the key retain the default without mutation."""
+    import json
+
+    from litfoundry.catalog import AuthSettings
+
+    with app.config["DB_SESSION_FACTORY"].session_factory.begin() as session:
+        settings = session.get(AuthSettings, 1)
+        policy = json.loads(settings.throttle_policy_json)
+        assert policy.pop("ad_per_identifier_max_attempts") == 3
+        settings.throttle_policy_json = json.dumps(policy)
+        revision = settings.revision
+    response = client.get("/api/v1/admin/auth-settings")
+    assert response.status_code == 200
+    assert response.json["throttle_policy"]["ad_per_identifier_max_attempts"] == 3
+    with app.config["DB_SESSION_FACTORY"].session_factory() as session:
+        settings = session.get(AuthSettings, 1)
+        assert "ad_per_identifier_max_attempts" not in json.loads(settings.throttle_policy_json)
+        assert settings.revision == revision

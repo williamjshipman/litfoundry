@@ -12,8 +12,10 @@ from sqlalchemy.orm import scoped_session
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import parse_offset_pagination
+from litfoundry.api.validation import json_object, require_object, string_field
 from litfoundry.auth.password_policy import minimum_password_length, validate_password
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
+from litfoundry.auth.throttling import DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS
 from litfoundry.catalog import AuditEvent, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
 
@@ -106,7 +108,10 @@ def get_auth_settings():
                 "password_policy": json.loads(settings.password_policy_json),
                 "access_token_minutes": settings.access_token_minutes,
                 "refresh_token_hours": settings.refresh_token_hours,
-                "throttle_policy": json.loads(settings.throttle_policy_json),
+                "throttle_policy": {
+                    "ad_per_identifier_max_attempts": DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
+                    **json.loads(settings.throttle_policy_json),
+                },
                 "revision": settings.revision,
             }
         ), 200
@@ -138,7 +143,7 @@ def update_auth_settings():
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        data = request.get_json() or {}
+        data = json_object()
         settings = get_or_create_auth_settings(db_session)
 
         # Update fields that were provided
@@ -173,7 +178,16 @@ def update_auth_settings():
                 )
 
         if "throttle_policy" in data:
-            settings.throttle_policy_json = json.dumps(data["throttle_policy"])
+            throttle_policy = require_object(data["throttle_policy"], "throttle_policy")
+            if "ad_per_identifier_max_attempts" in throttle_policy:
+                attempts = throttle_policy["ad_per_identifier_max_attempts"]
+                if type(attempts) is not int or attempts < 1:
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        400,
+                        "ad_per_identifier_max_attempts must be a positive integer",
+                    )
+            settings.throttle_policy_json = json.dumps(throttle_policy)
 
         # Bump revision to invalidate sessions
         settings.revision += 1
@@ -186,7 +200,10 @@ def update_auth_settings():
                 "password_policy": json.loads(settings.password_policy_json),
                 "access_token_minutes": settings.access_token_minutes,
                 "refresh_token_hours": settings.refresh_token_hours,
-                "throttle_policy": json.loads(settings.throttle_policy_json),
+                "throttle_policy": {
+                    "ad_per_identifier_max_attempts": DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS,
+                    **json.loads(settings.throttle_policy_json),
+                },
                 "revision": settings.revision,
             }
         ), 200
@@ -267,9 +284,9 @@ def create_user():
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        data = request.get_json() or {}
-        account_type = data.get("account_type", "local").lower()
-        role = data.get("role", "user").lower()
+        data = json_object()
+        account_type = string_field(data, "account_type", "local").lower()
+        role = string_field(data, "role", "user").lower()
 
         # Validate role
         if role not in ["admin", "user"]:
@@ -298,7 +315,7 @@ def create_user():
                     message="password is required for local accounts",
                 )
 
-            username = data.get("username", "").strip()
+            username = string_field(data, "username").strip()
             password = validate_password(
                 data.get("password"), get_or_create_auth_settings(db_session).password_policy_json
             )
@@ -379,13 +396,10 @@ def create_user():
                     message="sid is required for Active Directory accounts",
                 )
 
-            sid = data.get("sid", "").strip()
-            upn = data.get("upn", "").strip().lower() if data.get("upn") else None
-            samaccountname = (
-                data.get("samaccountname", "").strip().lower()
-                if data.get("samaccountname")
-                else None
-            )
+            sid = string_field(data, "sid").strip()
+            upn = string_field(data, "upn").strip().lower() or None
+            samaccountname = string_field(data, "samaccountname").strip().lower() or None
+            guid = string_field(data, "guid") or None
 
             # Validate SID format (basic check: starts with S-1-)
             if not sid.startswith("S-1-"):
@@ -439,7 +453,7 @@ def create_user():
                 id=str(uuid4()),
                 user_id=user.id,
                 sid=sid,
-                guid=data.get("guid"),
+                guid=guid,
                 samaccountname_normalized=samaccountname,
                 upn_normalized=upn,
                 created_at=datetime.now(timezone.utc),
@@ -523,7 +537,7 @@ def update_user(user_id):
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        data = request.get_json() or {}
+        data = json_object()
 
         user = db_session.query(User).filter_by(id=user_id).first()
         if not user:
@@ -540,13 +554,15 @@ def update_user(user_id):
                     message="rebind is only for Active Directory users",
                 )
 
-            rebind_data = data["rebind"]
+            rebind_data = require_object(data["rebind"], "rebind")
             if not rebind_data.get("sid"):
                 raise ApiError(
                     code="VALIDATION_ERROR", status=400, message="rebind.sid is required"
                 )
 
-            new_sid = rebind_data.get("sid", "").strip()
+            new_sid = string_field(rebind_data, "sid").strip()
+            new_upn = string_field(rebind_data, "upn").strip().lower()
+            new_sam = string_field(rebind_data, "samaccountname").strip().lower()
 
             # Validate SID format
             if not new_sid.startswith("S-1-"):
@@ -572,15 +588,9 @@ def update_user(user_id):
                     # Update the binding with new SID
                     old_sid = existing_binding.sid
                     existing_binding.sid = new_sid
-                    existing_binding.upn_normalized = (
-                        rebind_data.get("upn", "").strip().lower()
-                        if rebind_data.get("upn")
-                        else existing_binding.upn_normalized
-                    )
+                    existing_binding.upn_normalized = new_upn or existing_binding.upn_normalized
                     existing_binding.samaccountname_normalized = (
-                        rebind_data.get("samaccountname", "").strip().lower()
-                        if rebind_data.get("samaccountname")
-                        else existing_binding.samaccountname_normalized
+                        new_sam or existing_binding.samaccountname_normalized
                     )
                     existing_binding.updated_at = datetime.now(timezone.utc)
                     db_session.add(existing_binding)
@@ -630,6 +640,11 @@ def update_user(user_id):
                 }
             ), 200
 
+        if "role" in data:
+            string_field(data, "role")
+        if "active" in data and not isinstance(data["active"], bool):
+            raise ApiError("VALIDATION_ERROR", 400, "active must be boolean")
+
         # Admin cannot be disabled or role changed through PATCH
         if user.role == "admin" and user.username == "admin":
             if "active" in data and not data["active"]:
@@ -651,10 +666,6 @@ def update_user(user_id):
 
         # Update fields
         if "active" in data:
-            if not isinstance(data["active"], bool):
-                raise ApiError(
-                    code="VALIDATION_ERROR", status=400, message="active must be boolean"
-                )
             if user.active and not data["active"]:
                 # A later re-enable must not revive sessions that were ended by disabling.
                 # Revoke families and increment the version in the same transaction.
@@ -665,7 +676,7 @@ def update_user(user_id):
             user.active = data["active"]
 
         if "role" in data:
-            role = data["role"].lower()
+            role = string_field(data, "role").lower()
             if role not in ["admin", "user"]:
                 raise ApiError(
                     code="VALIDATION_ERROR", status=400, message="role must be 'admin' or 'user'"
@@ -739,7 +750,7 @@ def reset_user_password(user_id):
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
-        data = request.get_json() or {}
+        data = json_object()
 
         if not data.get("password"):
             raise ApiError(code="VALIDATION_ERROR", status=400, message="password is required")

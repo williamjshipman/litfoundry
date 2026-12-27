@@ -49,7 +49,7 @@ class TestLoginThrottlingBasics:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # 6th attempt should still work (limit is 10 per IP for default policy)
         response = client.post(
@@ -64,7 +64,7 @@ class TestLoginThrottlingBasics:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # 11th attempt should be throttled
         response = client.post(
@@ -100,7 +100,7 @@ class TestAdminThrottlingPerIPOnly:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # Regular user from same IP should also be throttled per IP
         # But if they use different username, they might have room under username-based throttle
@@ -115,7 +115,7 @@ class TestAdminThrottlingPerIPOnly:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "otheruser", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # 11th total attempt from this IP should be throttled
         response = client.post(
@@ -134,7 +134,7 @@ class TestUserThrottlingPerIdentifier:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "testuser", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # 6th attempt should be throttled (identifier limit reached)
         response = client.post(
@@ -157,7 +157,7 @@ class TestUserThrottlingPerIdentifier:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # Verify first IP is now throttled
         response = client.post(
@@ -196,7 +196,7 @@ class TestUserThrottlingPerIdentifier:
                 json={"username": "admin", "password": "WrongPassword"},
                 headers={"X-Forwarded-For": f"203.0.113.{attempt + 1}, 192.0.2.10"},
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
         response = client.post(
             "/api/v1/auth/login",
             json={"username": "admin", "password": "AdminPass123"},
@@ -228,7 +228,7 @@ class TestExponentialBackoff:
             )
 
             if attempt < 10:
-                assert response.status_code == 403  # Not throttled yet
+                assert response.status_code == 401  # Not throttled yet
             else:
                 # Attempts 11+ are throttled
                 assert response.status_code == 429
@@ -272,7 +272,7 @@ class TestThrottleWindowExpiry:
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            assert response.status_code == 403
+            assert response.status_code == 401
 
         # Manually expire the throttle window
         ip_key = "ip:127.0.0.1"
@@ -300,19 +300,121 @@ class TestThrottleIntegration:
         )
         assert response.status_code == 200
 
-        # 2. Multiple failed attempts (need 10 to hit the limit since 1 was used by success)
-        for i in range(10):
+        # Successful sign-ins do not count towards the IP limit.
+        for _ in range(10):
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
-            if i < 9:
-                assert response.status_code == 403
-            # 10th failed attempt (11th total) should be throttled
+            assert response.status_code == 401
 
-        # After 10 failed + 1 successful = 11 total, we should be throttled
+        response = client.post(
+            "/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123"}
+        )
         assert response.status_code == 429
 
         # 3. Verify Retry-After header
         retry_after = int(response.headers.get("Retry-After", 0))
         assert retry_after > 0
         assert retry_after <= 900
+
+
+def test_successes_do_not_throttle_and_reset_only_identifier(
+    client, db_session, regular_user_local
+):
+    """Successful login never consumes allowance and clears identifier failures."""
+    from litfoundry.catalog import LoginThrottle
+
+    endpoint = "/api/v1/auth/login"
+    bad = {"username": "testuser", "password": "wrong"}
+    good = {"username": "testuser", "password": "TestPass123"}
+    for _ in range(4):
+        response = client.post(endpoint, json=bad)
+        assert response.status_code == 401
+        assert response.json["code"] == "UNAUTHENTICATED"
+        assert response.json["message"] == "Invalid credentials"
+
+    for _ in range(12):
+        assert client.post(endpoint, json=good).status_code == 200
+    db_session.expire_all()
+    assert db_session.query(LoginThrottle).filter_by(key="id:local:testuser").first() is None
+    assert db_session.query(LoginThrottle).filter_by(key="ip:127.0.0.1").one().attempts == 4
+    for _ in range(5):
+        assert (
+            client.post(
+                endpoint, json=bad, environ_overrides={"REMOTE_ADDR": "192.0.2.1"}
+            ).status_code
+            == 401
+        )
+    assert (
+        client.post(endpoint, json=good, environ_overrides={"REMOTE_ADDR": "192.0.2.2"}).status_code
+        == 429
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        [1],
+        None,
+        123,
+        {"username": 123, "password": "x"},
+        {"username": None, "password": "x"},
+        {"username": "testuser", "password": 123},
+        {"username": "testuser", "password": None},
+        {"username": "testuser", "password": "x", "provider": None},
+        {"username": "testuser", "password": "x", "provider": 123},
+    ],
+)
+def test_malformed_login_json(client, body):
+    """Reject wrong field and body types as validation errors."""
+    import json
+
+    result = client.post(
+        "/api/v1/auth/login", data=json.dumps(body), content_type="application/json"
+    )
+    assert result.status_code == 400, result.json
+    assert result.json["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        [1],
+        None,
+        123,
+        {"token": 123, "password": "TestPass123"},
+        {"token": None, "password": "TestPass123"},
+        {"token": "test", "password": None},
+    ],
+)
+def test_malformed_bootstrap_json(client, body):
+    """Reject wrong bootstrap field and body types as validation errors."""
+    import json
+
+    result = client.post(
+        "/api/v1/setup/admin", data=json.dumps(body), content_type="application/json"
+    )
+    assert result.status_code == 400, result.json
+    assert result.json["code"] == "VALIDATION_ERROR"
+
+
+def test_generic_local_login_errors(client, db_session, regular_user_local):
+    """Unknown, disabled and wrong-password accounts yield the same generic result."""
+    endpoint = "/api/v1/auth/login"
+    cases = [
+        {"username": "testuser", "password": "wrong"},
+        {"username": "nonexistent", "password": "wrong"},
+    ]
+    for case in cases:
+        result = client.post(endpoint, json=case)
+        assert result.status_code == 401
+        assert result.json["code"] == "UNAUTHENTICATED"
+        assert result.json["message"] == "Invalid credentials"
+    regular_user_local.active = False
+    db_session.commit()
+    result = client.post(endpoint, json={"username": "testuser", "password": "TestPass123"})
+    assert result.status_code == 401
+    assert result.json["code"] == "UNAUTHENTICATED"
+    assert result.json["message"] == "Invalid credentials"

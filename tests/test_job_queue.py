@@ -494,12 +494,13 @@ class TestJobQueueCancellation:
         assert not queue.cancel_job(job_id)
 
     def test_live_cancelling_worker_renews_lease_until_settled(
-        self, queue, setup_users, engine, tmp_path, monkeypatch
+        self, setup_users, engine, tmp_path, monkeypatch
     ):
         """A live worker retains its lease and capacity until cancellation is settled."""
         from litfoundry.jobs.worker import Worker
 
-        monkeypatch.setattr("litfoundry.jobs.queue.MAX_RUNNING_JOBS_PER_USER", 1)
+        monkeypatch.setenv("LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER", "1")
+        queue = JobQueue(engine, worker_id="test-worker-1")
         job_id = queue.enqueue("test", setup_users)
         claimed = queue.claim()
         assert claimed is not None

@@ -302,3 +302,18 @@ def test_insecure_cookie_not_enabled_outside_loopback_workstation(mode, address)
         }
     )
     assert app.config["JWT_COOKIE_SECURE"] is True
+
+
+def test_empty_environment_host_allowlist_fails_closed(tmp_path, monkeypatch):
+    """A blank production environment setting must not accept arbitrary Hosts."""
+    from litfoundry.server import start_server
+
+    monkeypatch.setenv("LITFOUNDRY_ALLOWED_HOSTS", "")
+    initialize_data_root(tmp_path)
+    with mock.patch("waitress.serve") as waitress_serve:
+        start_server(tmp_path, port=5080, mode="server")
+    app = waitress_serve.call_args.args[0]
+    assert app.config["LITFOUNDRY_ALLOWED_HOSTS"] == "localhost,127.0.0.1"
+    client = app.test_client()
+    assert client.get("/api/v1/health/live", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/api/v1/health/live", headers={"Host": "localhost"}).status_code == 200

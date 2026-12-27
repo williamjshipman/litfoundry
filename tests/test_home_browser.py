@@ -327,3 +327,32 @@ def test_real_expired_access_cookie_refreshes_home(browser_page, browser_url, ap
     expect(page.get_by_text("No projects found", exact=True)).to_be_visible()
     expect(page.get_by_text("No recent jobs", exact=True)).to_be_visible()
     expect(page).to_have_url(browser_url + "/")
+
+
+def test_invalid_login_does_not_refresh(browser_page, browser_url, app, client):
+    """Bad credentials remain on sign-in with the generic error and no refresh."""
+    login_test_admin(app, client)
+    page = browser_page
+    calls = []
+    page.on("request", lambda request: calls.append(request.url))
+    page.goto(browser_url + "/sign-in")
+    page.get_by_placeholder("username", exact=True).fill("admin")
+    page.locator("input[type=password]").fill("wrong-password")
+    with page.expect_response(
+        lambda response: response.url.endswith("/api/v1/auth/login")
+    ) as login:
+        page.get_by_role("button", name="Sign in", exact=True).click()
+    assert login.value.status == 401
+    expect(page.get_by_text("Invalid credentials", exact=True)).to_be_visible()
+    expect(page).to_have_url(browser_url + "/sign-in")
+    # The shared API client likewise treats a login 401 as a terminal credentials error.
+    code = page.evaluate("""async () => {
+        const {apiClient} = await import('/frontend/js/api-client.js');
+        try {
+            await apiClient.post('/auth/login', {username: 'admin', password: 'wrong-password'});
+        } catch (error) {
+            return error.code;
+        }
+    }""")
+    assert code == "UNAUTHENTICATED"
+    assert not any(url.endswith("/api/v1/auth/refresh") for url in calls)

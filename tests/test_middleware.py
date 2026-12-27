@@ -32,7 +32,7 @@ def app_with_trusted_proxies():
 
 @pytest.fixture
 def app_no_allowlist():
-    """Create a Flask app without host allowlist (all hosts allowed)."""
+    """Create a Flask app with an explicitly empty allowlist."""
     from litfoundry.app import create_app
 
     config = {
@@ -102,16 +102,16 @@ class TestHostAllowlist:
         response = client.get("/api/v1/health/live", headers={"Host": "attacker.com"})
         assert response.status_code == 400
 
-    def test_empty_allowlist_allows_all(self, app_no_allowlist):
-        """Test that an empty allowlist allows all hosts."""
+    def test_empty_allowlist_falls_back_to_loopback(self, app_no_allowlist):
+        """The legacy accept-any-host behavior violated OpenSpec."""
         client = app_no_allowlist.test_client()
 
-        # Any host should be allowed
         response = client.get("/api/v1/health/live", headers={"Host": "any.example.com"})
-        assert response.status_code == 200
+        assert response.status_code == 400
+        assert response.json["code"] == "VALIDATION_ERROR"
 
-        response = client.get("/api/v1/health/live", headers={"Host": "localhost"})
-        assert response.status_code == 200
+        for host in ("localhost", "127.0.0.1:5080"):
+            assert client.get("/api/v1/health/live", headers={"Host": host}).status_code == 200
 
 
 class TestTrustedProxies:
@@ -323,3 +323,75 @@ class TestMiddlewareIntegration:
             },
         )
         assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "config", [{}, {"LITFOUNDRY_ALLOWED_HOSTS": " , "}, {"LITFOUNDRY_ALLOWED_HOSTS": []}]
+)
+def test_unset_or_blank_host_allowlist_rejects_unknown_host(config):
+    """No factory configuration can silently turn off the allowlist."""
+    from litfoundry.app import create_app
+
+    app = create_app(config)
+    client = app.test_client()
+    assert client.get("/api/v1/health/live", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/api/v1/health/live", headers={"Host": "localhost"}).status_code == 200
+
+
+@pytest.mark.parametrize("configured", ["::1", "[::1]", "0:0:0:0:0:0:0:1"])
+def test_ipv6_literal_host_allowlist(configured):
+    """Configured IPv6 literals match bracketed HTTP authorities, ignoring ports."""
+    from litfoundry.app import create_app
+
+    app = create_app({"LITFOUNDRY_ALLOWED_HOSTS": f"{configured},LOCALHOST"})
+    client = app.test_client()
+    for host in ("[::1]", "[::1]:5080", "[0:0:0:0:0:0:0:1]:8080", "localhost"):
+        assert client.get("/api/v1/health/live", headers={"Host": host}).status_code == 200
+    for host in ("[::2]:5080", "[::1]:65536", "[::1].evil.example", "localhost.evil.example"):
+        assert client.get("/api/v1/health/live", headers={"Host": host}).status_code == 400
+
+
+def test_ipv6_effective_host_from_trusted_proxy():
+    """Forwarded host is evaluated only after trusted-peer validation."""
+    from litfoundry.app import create_app
+
+    app = create_app(
+        {
+            "LITFOUNDRY_TRUSTED_PROXIES": "10.0.0.1",
+            "LITFOUNDRY_ALLOWED_HOSTS": "::1",
+        }
+    )
+    client = app.test_client()
+    for host, status in (("[::1]:8443", 200), ("[::2]:8443", 400)):
+        result = client.get(
+            "/api/v1/health/live",
+            headers={"X-Forwarded-Host": host, "X-Forwarded-Proto": "https"},
+            environ_base={"REMOTE_ADDR": "10.0.0.1"},
+        )
+        assert result.status_code == status
+
+
+def test_untrusted_proxy_api_error_correlates_with_log(app_with_trusted_proxies, caplog):
+    """WSGI rejection must not bypass the API's JSON/request-id convention."""
+    from uuid import UUID
+
+    client = app_with_trusted_proxies.test_client()
+    result = client.get(
+        "/api/v1/health/live",
+        headers={"X-Forwarded-For": "10.0.0.1", "X-Request-ID": "spoofed"},
+        environ_base={"REMOTE_ADDR": "10.0.0.3"},
+    )
+    assert result.status_code == 403
+    assert result.is_json
+    request_id = result.headers["X-Request-ID"]
+    assert str(UUID(request_id)) == request_id
+    assert result.json == {
+        "code": "FORBIDDEN",
+        "message": "Access forbidden",
+        "request_id": request_id,
+    }
+    assert any(getattr(record, "request_id", None) == request_id for record in caplog.records)
+    head = client.head("/api/v1/health/live", environ_base={"REMOTE_ADDR": "10.0.0.3"})
+    assert head.status_code == 403
+    assert head.data == b""
+    assert head.headers["X-Request-ID"]

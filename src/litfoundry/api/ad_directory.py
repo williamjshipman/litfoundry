@@ -10,6 +10,7 @@ from sqlalchemy.orm import scoped_session
 from litfoundry.api.admin import log_audit_event, require_admin
 from litfoundry.api.errors import ApiError
 from litfoundry.api.middleware import mutating_route
+from litfoundry.api.validation import json_object, string_field
 from litfoundry.auth.ad_provider import ActiveDirectoryProvider
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, RefreshToken, User
 from litfoundry.directory import (
@@ -380,14 +381,10 @@ def resolve_ad_user():
     """Resolve an AD user and return their details."""
     require_admin()
 
-    data = request.get_json()
-    if not data or "identifier" not in data:
+    data = json_object()
+    identifier = string_field(data, "identifier").strip()
+    if not identifier:
         raise ApiError("VALIDATION_ERROR", 400, "identifier required")
-
-    raw_identifier = data.get("identifier")
-    if not isinstance(raw_identifier, str):
-        raise ApiError("VALIDATION_ERROR", 400, "Invalid directory identifier")
-    identifier = raw_identifier.strip()
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
