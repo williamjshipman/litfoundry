@@ -12,6 +12,7 @@ from ldap3 import (
     Connection,
     Server,
     ServerPool,
+    set_config_parameter,
 )
 from ldap3.core.exceptions import (
     LDAPBindError,
@@ -24,6 +25,11 @@ from ldap3.core.tls import Tls
 from ldap3.utils.conv import escape_filter_chars
 
 logger = logging.getLogger(__name__)
+
+# ldap3 sleeps for this many seconds (default 10) after every pass over a server
+# pool, including the last. Pools here make one pass, so the sleep only delays the
+# failure. Zero would busy-loop if a pool were ever created with active=True.
+set_config_parameter("POOLING_LOOP_TIMEOUT", 0)
 
 # Attribute allowlist for directory searches
 ALLOWED_ATTRIBUTES = [
@@ -120,8 +126,22 @@ class DirectoryClient:
         self.server_pool = self._build_server_pool()
         self.connection: Optional[Connection] = None
 
+    @staticmethod
+    def slowest_phase_seconds(
+        controller_count: int, connection_timeout: int, read_timeout: int
+    ) -> int:
+        """Bound one lookup or user bind by its configured network timeouts.
+
+        ldap3 probes the whole pool when a connection is created and again when it
+        opens, then connects. StartTLS, bind and search each wait for one response.
+        """
+        return (2 * controller_count + 1) * connection_timeout + 3 * read_timeout
+
     def _build_server_pool(self) -> ServerPool:
-        """Build a server pool with FIRST strategy and active checks."""
+        """Build a pool that tries each controller once, in order, then fails.
+
+        ``active`` is the number of passes; ``True`` would retry forever.
+        """
         servers = []
         for controller in self.domain_controllers:
             use_ssl = self.tls_mode == "ldaps"
@@ -135,7 +155,8 @@ class DirectoryClient:
             )
             servers.append(server)
 
-        return ServerPool(servers, active=True, pool_strategy=FIRST)
+        # ldap3 accepts a pass count here, but its type stubs only allow a bool.
+        return ServerPool(servers, active=1, pool_strategy=FIRST)  # type: ignore[arg-type]
 
     def connect_and_search(
         self,

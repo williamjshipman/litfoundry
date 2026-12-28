@@ -384,6 +384,9 @@ Throttle-policy settings accept only these fields: `per_ip_max_attempts`,
 must be positive integers; backoff durations must be finite positive numbers.
 The failure window cannot exceed 1,440 minutes (24 hours); other values
 cannot exceed 2,147,483,647. The maximum backoff must be at least the base backoff.
+The backoff values are validated and stored but do not currently change how long a
+block lasts: a throttled sign-in is refused until the failure window ends, and
+`Retry-After` reports the time remaining.
 Invalid or unknown fields fail with HTTP 400 without changing
 the saved policy. A partial policy uses defaults for omitted fields.
 For legacy malformed policies, the server keeps valid settings and uses
@@ -400,13 +403,21 @@ sign-ins. Failures settle the reservation into the corresponding failure
 counters; success releases it and clears only the authenticated identifier's
 completed failures (not pending reservations or shared IP failure history).
 
-A request abandoned by a crashed process retains its reservation conservatively
-for up to 24 hours; this is at least the maximum configurable failure window.
-The server renews the reservation before the directory password bind. A live
-process or host suspended in credential verification for longer than 24 hours
-cannot be safely assumed to have stopped merely because its reservation expired:
-stop such processes before restarting service. The reservation is not a process
-liveness detector.
+A request abandoned by a crashed process retains its reservation until it expires,
+and the attempt is not counted as a failure. Local sign-ins reserve capacity for two
+minutes. Active Directory sign-ins add the longest time one directory lookup or bind
+can take with the configured controllers and timeouts (about five minutes in total with
+one controller and default timeouts), and the server renews the reservation before the
+directory password bind. A process or host suspended during verification for longer
+than this is treated as abandoned. The reservation is not a process liveness detector.
+
+If the catalogue is locked when a sign-in finishes, the server retries the cleanup
+once and then logs the failure. The response to the sign-in is unaffected and the
+reservation expires as above.
+
+When no configured domain controller can be reached, sign-in returns HTTP 503
+`DIRECTORY_UNAVAILABLE` after trying each controller, and the attempt does not count
+towards any limit.
 
 Catalogue migration 009 adds the pending login reservation table and preserves
 existing login failure counters. Stop all server and worker processes, run

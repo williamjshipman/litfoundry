@@ -211,15 +211,11 @@ class TestUserThrottlingPerIdentifier:
         assert response.status_code == 200
 
 
-class TestExponentialBackoff:
-    """Test exponential backoff calculation."""
+class TestRetryAfter:
+    """Test the advertised wait while a block is in force."""
 
-    def test_backoff_increases_exponentially(self, app, client, admin_user_local):
-        """Retry-After time increases exponentially after threshold."""
-        # Populate throttle table with many attempts
-        # First 10: no backoff (within limit)
-        # 11+: exponential backoff
-
+    def test_refused_attempts_do_not_extend_the_block(self, app, client, admin_user_local):
+        """Retry-After counts down to the end of the failure window."""
         retry_afters = []
 
         for attempt in range(15):
@@ -235,29 +231,23 @@ class TestExponentialBackoff:
                 retry_after = int(response.headers.get("Retry-After", 0))
                 retry_afters.append(retry_after)
 
-        # Verify backoff increased exponentially
-        # First throttled attempt: 1s, then 2s, 4s, 8s (doubling)
-        if len(retry_afters) >= 2:
-            # Backoff should increase or stay same due to exponential growth
-            for i in range(1, len(retry_afters)):
-                # Later attempts should have equal or greater backoff
-                assert retry_afters[i] >= retry_afters[0] or retry_afters[i] > 0
+        assert len(retry_afters) == 5
+        assert retry_afters == sorted(retry_afters, reverse=True)
+        assert 840 <= retry_afters[-1] <= 900
 
-    def test_backoff_capped_at_max(self, app, client, admin_user_local):
-        """Backoff time is capped at maximum (default 900 seconds = 15 min)."""
-        # Make many attempts to hit max backoff
+    def test_retry_after_never_exceeds_the_window(self, app, client, admin_user_local):
+        """Repeated refusals stay within the default 15-minute window."""
         for i in range(50):
             response = client.post(
                 "/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword"}
             )
 
-        # Final response should show capped backoff
         response = client.post(
             "/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123"}
         )
         assert response.status_code == 429
         retry_after = int(response.headers.get("Retry-After", 0))
-        assert retry_after <= 900  # Capped at 15 minutes
+        assert retry_after <= 900
 
 
 class TestThrottleWindowExpiry:

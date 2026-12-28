@@ -1,12 +1,16 @@
 """Authentication and setup API endpoints."""
 
 import json
+from collections.abc import Callable
 from datetime import datetime, timezone
+from time import sleep
+from typing import TypeVar
 from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import text
-from sqlalchemy.orm import scoped_session
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, scoped_session
 
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
@@ -38,9 +42,58 @@ from litfoundry.catalog import (
     RefreshToken,
     User,
 )
+from litfoundry.directory import DirectoryClient, DirectoryConnectionError
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
 setup_bp = Blueprint("setup", __name__, url_prefix="/api/v1/setup")
+
+_T = TypeVar("_T")
+# Longest legitimate identifier is far shorter; bounds anonymous audit records.
+_MAX_AUDITED_IDENTIFIER = 256
+
+
+def _write_reliably(description: str, operation: Callable[[Session], _T]) -> _T | None:
+    """Run a short catalogue write, retrying one lock timeout.
+
+    A final failure is logged and returns None: it must not replace the response
+    to the sign-in itself.
+    """
+    factory = current_app.config["DB_SESSION_FACTORY"].session_factory
+    for final in (False, True):
+        try:
+            with factory() as session:
+                return operation(session)
+        except OperationalError:
+            if final:
+                current_app.logger.exception("Failed to write %s", description)
+            else:
+                sleep(0.1)
+        except Exception:
+            current_app.logger.exception("Failed to write %s", description)
+            break
+    return None
+
+
+def _sign_in_event(attempt: dict[str, str], outcome: str, user: User | None = None) -> AuditEvent:
+    """Describe one sign-in attempt; only a verified user is named as the actor."""
+    user_id = user.id if user is not None else None
+    return AuditEvent(
+        id=str(uuid4()),
+        actor_user_id=user_id,
+        action="sign_in",
+        resource_type="user",
+        resource_id=user_id,
+        details=json.dumps({**attempt, "outcome": outcome}),
+        status="success" if user is not None else "failure",
+        request_id=get_or_create_request_id(),
+        ip_address=request.remote_addr or "unknown",
+        created_at=datetime.now(timezone.utc),
+    )
+
+
+def _record_failed_sign_in(session: Session, attempt: dict[str, str], outcome: str) -> None:
+    session.add(_sign_in_event(attempt, outcome))
+    session.commit()
 
 
 def check_admin_exists(session) -> bool:
@@ -172,6 +225,9 @@ def login():
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     reservation_id = None
     active_throttler = None
+    keep_counters = False
+    attempt: dict[str, str] | None = None
+    failure: str | None = None
     try:
         data = json_object()
         username = string_field(data, "username").strip()
@@ -193,6 +249,12 @@ def login():
                 status=400,
                 message=f"Provider '{provider_name}' not available",
             )
+
+        # Well-formed from here on, so every outcome is audited.
+        attempt = {
+            "provider": provider_name,
+            "identifier": string_field(data, "username")[:_MAX_AUDITED_IDENTIFIER],
+        }
 
         # Get auth settings and set up throttling
         auth_settings = get_or_create_auth_settings(db_session)
@@ -243,6 +305,13 @@ def login():
                     status=403,
                     message="Active Directory authentication is not available",
                 )
+            # The reservation is renewed before the user bind, so it has to outlast
+            # one directory phase rather than the whole sign-in.
+            ad_throttler.reservation_seconds += DirectoryClient.slowest_phase_seconds(
+                len(json.loads(ad_config.domain_controllers_json)),
+                ad_config.connection_timeout_seconds,
+                ad_config.read_timeout_seconds,
+            )
             throttle_identifier = f"name:{username}"
             parsed = ActiveDirectoryProvider.parse_identifier(username, ad_config)
             if parsed is not None:
@@ -305,7 +374,16 @@ def login():
             provider = ActiveDirectoryProvider(before_user_bind=admit_resolved_sid)
         else:
             provider = LocalProvider()
-        user = provider.verify_credentials(username, password, db_session)
+        try:
+            user = provider.verify_credentials(username, password, db_session)
+        except DirectoryConnectionError as exc:
+            # No password was checked, so the slot is released without a failure.
+            keep_counters = True
+            raise ApiError(
+                code="DIRECTORY_UNAVAILABLE",
+                status=503,
+                message="The directory is currently unavailable. Please try again later.",
+            ) from exc
         if resolved_throttle is not None and resolved_throttle["throttled"]:
             raise ApiError(
                 code="AUTH_THROTTLED",
@@ -326,17 +404,24 @@ def login():
                 raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid credentials")
             ad_config.last_directory_success_at = datetime.now(timezone.utc)
 
+        keep_counters = True
         user.last_login_at = datetime.now(timezone.utc)
         db_session.add(user)
         db_session.commit()
 
-        with admission_factory() as admission:
-            if not active_throttler.settle(admission, reservation_id, success=True):
-                raise ApiError(code="INTERNAL_ERROR", status=500, message="Login admission expired")
-        reservation_id = None
+        settled = _write_reliably(
+            "sign-in slot",
+            lambda session: active_throttler.settle(session, reservation_id, success=True),
+        )
+        if settled is False:
+            raise ApiError(code="INTERNAL_ERROR", status=500, message="Login admission expired")
+        if settled:
+            reservation_id = None
 
         from flask_jwt_extended import set_access_cookies, set_refresh_cookies
 
+        # Commits together with the session, so no session starts unrecorded.
+        db_session.add(_sign_in_event(attempt, "SUCCESS", user))
         pair = create_token_pair(user, db_session, auth_settings)
         access_token = pair["access_token"]
         refresh_token = pair["refresh_token"]
@@ -358,16 +443,29 @@ def login():
 
         return response_data, 200
 
-    except ApiError:
+    except ApiError as exc:
+        failure = exc.code
         raise
     except Exception:
+        failure = "INTERNAL_ERROR"
         current_app.logger.exception("Login failed")
         raise ApiError(code="INTERNAL_ERROR", status=500, message="Login failed")
     finally:
         db_session.remove()
         if reservation_id is not None and active_throttler is not None:
-            with admission_factory() as admission:
-                active_throttler.settle(admission, reservation_id, success=False)
+            _write_reliably(
+                "sign-in slot",
+                lambda session: (
+                    active_throttler.release(session, reservation_id)
+                    if keep_counters
+                    else active_throttler.settle(session, reservation_id, success=False)
+                ),
+            )
+        if attempt is not None and failure is not None:
+            _write_reliably(
+                "sign-in audit event",
+                lambda session: _record_failed_sign_in(session, attempt, failure),
+            )
 
 
 @auth_bp.route("/refresh", methods=["POST"])

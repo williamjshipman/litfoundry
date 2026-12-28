@@ -7,6 +7,19 @@ import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
 import { apiClient } from '/frontend/js/api-client.js';
 
+const formatValue = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
+
+/**
+ * Structured details get one line per field, so submitted text (such as the name
+ * typed at sign-in) cannot pass itself off as another field.
+ */
+const renderDetails = (details) => {
+  if (details === null || details === undefined) return '';
+  if (typeof details !== 'object' || Array.isArray(details)) return formatValue(details);
+  return Object.entries(details).map(([field, value]) =>
+    h('div', { key: field }, `${field}: ${formatValue(value)}`));
+};
+
 export default {
   name: 'AdminAuditPage',
   setup() {
@@ -63,6 +76,7 @@ export default {
                 h('th', { class: 'px-4 py-2 text-left' }, 'Resource'),
                 h('th', { class: 'px-4 py-2 text-left' }, 'Status'),
                 h('th', { class: 'px-4 py-2 text-left' }, 'IP Address'),
+                h('th', { class: 'px-4 py-2 text-left' }, 'Details'),
               ]),
             ]),
             h('tbody', {}, events.value.map((event) =>
@@ -76,6 +90,10 @@ export default {
                   ),
                 ),
                 h('td', { class: 'px-4 py-2' }, event.ip_address),
+                h('td', {
+                  class: 'px-4 py-2',
+                  style: { minWidth: '14rem', overflowWrap: 'anywhere' },
+                }, renderDetails(event.details)),
               ]),
             )),
           ]),

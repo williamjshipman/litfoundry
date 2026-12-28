@@ -16,7 +16,7 @@ from litfoundry.api.validation import json_object, require_object, string_field
 from litfoundry.auth.password_policy import minimum_password_length, validate_password
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
 from litfoundry.auth.throttle_policy import load_throttle_policy, validate_throttle_policy
-from litfoundry.catalog import AuditEvent, RefreshToken, User
+from litfoundry.catalog import AuditEvent, AuthSettings, RefreshToken, User
 from litfoundry.filesystem import validate_contained_path
 
 bp = Blueprint("admin", __name__, url_prefix="/api/v1/admin")
@@ -74,6 +74,23 @@ def log_audit_event(
         current_app.logger.warning(f"Failed to log audit event: {str(e)}")
     finally:
         db_session.close()
+
+
+def _audited_auth_settings(settings: AuthSettings) -> dict[str, object]:
+    """Describe the effective settings, leaving out unrecognised submitted fields."""
+    min_length: int | None
+    try:
+        min_length = minimum_password_length(json.loads(settings.password_policy_json))
+    except (ApiError, ValueError):
+        # An unusable stored policy must stay repairable.
+        min_length = None
+    return {
+        "min_length": min_length,
+        "access_token_minutes": settings.access_token_minutes,
+        "refresh_token_hours": settings.refresh_token_hours,
+        **load_throttle_policy(settings.throttle_policy_json),
+        "revision": settings.revision,
+    }
 
 
 @bp.route("/auth-settings", methods=["GET"])
@@ -142,6 +159,7 @@ def update_auth_settings():
     try:
         data = json_object()
         settings = get_or_create_auth_settings(db_session)
+        before = _audited_auth_settings(settings)
 
         # Update fields that were provided
         if "password_policy" in data:
@@ -187,6 +205,19 @@ def update_auth_settings():
         settings.updated_at = datetime.now(timezone.utc)
         db_session.add(settings)
         db_session.commit()
+
+        after = _audited_auth_settings(settings)
+        log_audit_event(
+            action="update_auth_settings",
+            resource_type="auth_settings",
+            details=json.dumps(
+                {
+                    field: {"old": before[field], "new": value}
+                    for field, value in after.items()
+                    if value != before[field]
+                }
+            ),
+        )
 
         return jsonify(
             {
@@ -654,7 +685,8 @@ def update_user(user_id):
                 message="Cannot change account_type directly (use dedicated actions)",
             )
 
-        # Update fields
+        # Update fields. Only these are audited: the raw body could hold a password.
+        applied: dict[str, object] = {}
         if "active" in data:
             if user.active and not data["active"]:
                 # A later re-enable must not revive sessions that were ended by disabling.
@@ -664,6 +696,7 @@ def update_user(user_id):
                     {"revoked_at": datetime.now(timezone.utc)}, synchronize_session=False
                 )
             user.active = data["active"]
+            applied["active"] = user.active
 
         if "role" in data:
             role = string_field(data, "role").lower()
@@ -676,6 +709,7 @@ def update_user(user_id):
                     code="FORBIDDEN", status=403, message="Only the built-in admin is allowed"
                 )
             user.role = role
+            applied["role"] = role
 
         user.updated_at = datetime.now(timezone.utc)
         db_session.add(user)
@@ -686,7 +720,7 @@ def update_user(user_id):
             action="update_user",
             resource_type="user",
             resource_id=user.id,
-            details=json.dumps(data),
+            details=json.dumps(applied),
         )
 
         return jsonify(

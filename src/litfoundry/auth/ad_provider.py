@@ -115,9 +115,14 @@ class ActiveDirectoryProvider:
                 user_dn = result["dn"]
                 attributes = result["attributes"]
 
-            except (DirectorySearchError, DirectoryBindError, DirectoryConnectionError):
+            except (DirectorySearchError, DirectoryBindError):
                 self._pad_timing(start_time)
                 return None
+            except DirectoryConnectionError:
+                # An outage is not a credential failure. Nothing about the account
+                # is known yet, so reporting it reveals nothing.
+                self._pad_timing(start_time)
+                raise
 
             # Extract SID from search result
             sid = self._extract_sid(attributes.get("objectSid"))
@@ -172,6 +177,8 @@ class ActiveDirectoryProvider:
             self._pad_timing(start_time)
             return user
 
+        except DirectoryConnectionError:
+            raise
         except Exception:
             self._pad_timing(start_time)
             return None

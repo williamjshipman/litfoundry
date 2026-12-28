@@ -43,6 +43,8 @@ def create_catalog_engine(catalog_path: Path, *, require_existing: bool = False)
         db_url,
         echo=False,
         poolclass=NullPool,  # Release SQLite handles when connections close
+        # Error text reaches logs and audit records; rows here hold password hashes.
+        hide_parameters=True,
     )
 
     # Configure SQLite pragmas on each connection (register only once)

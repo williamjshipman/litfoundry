@@ -141,10 +141,15 @@ All sensitive operations are recorded in the audit log (`audit_events` table):
 
 Catalogue events track system-wide operations:
 - User creation, updates, and deletion
-- Authentication and authorization failures
-- Admin configuration changes
+- Every sign-in attempt, successful or failed (action `sign_in`), with the provider,
+  the identifier as submitted (first 256 characters), the source IP address and the outcome
+- Authorization failures
+- Admin configuration changes, including the password policy, session lifetimes and sign-in
+  limits (action `update_auth_settings`), with the old and new values
 - Sharing and access control changes
 - Admin access to non-owned projects
+
+Admin → Audit lists these events, with the recorded details of each in the Details column.
 
 ### Project Audit Events
 

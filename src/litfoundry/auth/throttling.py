@@ -11,6 +11,8 @@ from litfoundry.catalog import LoginThrottle
 from litfoundry.catalog.models import LoginReservation
 
 DEFAULT_AD_IDENTIFIER_MAX_ATTEMPTS = 3
+# Time allowed for password hashing and catalogue writes, excluding directory I/O.
+LOCAL_RESERVATION_SECONDS = 120
 
 
 class ThrottleResult(TypedDict):
@@ -73,6 +75,7 @@ class LoginThrottler:
         ip_policy: ThrottlingPolicy,
         identifier_policy: ThrottlingPolicy,
         provider: str = "local",
+        reservation_seconds: float = LOCAL_RESERVATION_SECONDS,
     ):
         """Initialize throttler with separate policies for IP and identifier.
 
@@ -80,11 +83,15 @@ class LoginThrottler:
             ip_policy: Policy for per-IP throttling
             identifier_policy: Policy for per-identifier (username) throttling
             provider: Namespace for provider-specific identifier counters
+            reservation_seconds: Lifetime of a pending sign-in. It must exceed the
+                slowest live verification, because an expired reservation is
+                treated as abandoned and stops counting towards the limits.
 
         """
         self.ip_policy = ip_policy
         self.identifier_policy = identifier_policy
         self.provider = provider
+        self.reservation_seconds = reservation_seconds
 
     def identifier_key(self, identifier: str) -> str:
         """Return the normalized provider-specific throttle key."""
@@ -97,13 +104,26 @@ class LoginThrottler:
         """Check failures and outstanding reservations under the writer lock."""
         row = session.get(LoginThrottle, key)
         attempts = 0
+        window_end = now
         if row and row.expires_at.replace(tzinfo=timezone.utc) > now:
             attempts = row.attempts
-        pending = session.query(LoginReservation).filter(column == key).count()
-        if attempts + pending >= policy.max_attempts:
-            backoff = self.calculate_backoff_seconds(attempts, policy)
-            return {"throttled": True, "retry_after_seconds": max(1, math.ceil(backoff))}
-        return {"throttled": False, "retry_after_seconds": None}
+            window_end = row.expires_at.replace(tzinfo=timezone.utc)
+        pending = [
+            expires_at.replace(tzinfo=timezone.utc)
+            for (expires_at,) in session.query(LoginReservation.expires_at).filter(column == key)
+        ]
+
+        def has_capacity(moment: datetime) -> bool:
+            failures = attempts if window_end > moment else 0
+            return failures + sum(end > moment for end in pending) < policy.max_attempts
+
+        if has_capacity(now):
+            return {"throttled": False, "retry_after_seconds": None}
+        # Capacity returns when failures or abandoned reservations expire. Everything
+        # has expired by the last of these moments, so one always qualifies.
+        available_at = next(end for end in sorted([window_end, *pending]) if has_capacity(end))
+        wait = math.ceil((available_at - now).total_seconds())
+        return {"throttled": True, "retry_after_seconds": max(1, wait)}
 
     @staticmethod
     def _lock_reservations(session: Session) -> datetime:
@@ -120,19 +140,20 @@ class LoginThrottler:
         ip_key = f"ip:{ip}"
         key = None if is_admin else self.identifier_key(identifier)
         result = self._capacity(session, ip_key, self.ip_policy, LoginReservation.ip_key, now)
-        if not result["throttled"] and key is not None:
-            result = self._capacity(
+        if key is not None:
+            by_identifier = self._capacity(
                 session, key, self.identifier_policy, LoginReservation.identifier_key, now
             )
+            # Report whichever block lasts longer.
+            if (by_identifier["retry_after_seconds"] or 0) > (result["retry_after_seconds"] or 0):
+                result = by_identifier
         if not result["throttled"]:
-            # Conservatively retain reservations from crashed processes for 24h.
-            # Finite provider timeouts normally settle long before this deadline.
             session.add(
                 LoginReservation(
                     id=reservation_id,
                     ip_key=ip_key,
                     identifier_key=key,
-                    expires_at=now + timedelta(hours=24),
+                    expires_at=now + timedelta(seconds=self.reservation_seconds),
                 )
             )
         session.commit()
@@ -147,7 +168,7 @@ class LoginThrottler:
             return {"throttled": True, "retry_after_seconds": 1}
         key = self.identifier_key(identifier)
         if reservation.identifier_key == key:
-            reservation.expires_at = now + timedelta(hours=24)
+            reservation.expires_at = now + timedelta(seconds=self.reservation_seconds)
             session.commit()
             return {"throttled": False, "retry_after_seconds": None}
         result = self._capacity(
@@ -157,7 +178,7 @@ class LoginThrottler:
             session.delete(reservation)
         else:
             reservation.identifier_key = key
-            reservation.expires_at = now + timedelta(hours=24)
+            reservation.expires_at = now + timedelta(seconds=self.reservation_seconds)
         session.commit()
         return result
 
@@ -179,6 +200,12 @@ class LoginThrottler:
         session.commit()
         return True
 
+    def release(self, session: Session, reservation_id: str) -> None:
+        """Drop a reservation whose password was never checked, keeping all counters."""
+        self._lock_reservations(session)
+        session.query(LoginReservation).filter_by(id=reservation_id).delete()
+        session.commit()
+
     @staticmethod
     def _record_key(session: Session, key: str, policy: ThrottlingPolicy) -> None:
         now = datetime.now(timezone.utc)
@@ -199,30 +226,3 @@ class LoginThrottler:
                 row.attempts = 1
                 row.expires_at = now + timedelta(minutes=policy.window_minutes)
             row.last_attempt_at = now
-
-    def calculate_backoff_seconds(self, attempts: int, policy: ThrottlingPolicy) -> float:
-        """Calculate exponential backoff based on attempt count.
-
-        Formula: base * 2^(max(attempts - max + 1, 0))
-        This gives exponential growth starting when max_attempts is reached.
-
-        Args:
-            attempts: Number of attempts made
-            policy: Throttling policy
-
-        Returns:
-            Backoff time in seconds, capped at policy maximum
-
-        """
-        if attempts < policy.max_attempts:
-            return 0.0
-
-        excess_attempts = attempts - policy.max_attempts + 1
-        if excess_attempts - 1 >= (
-            math.log2(policy.backoff_max_seconds) - math.log2(policy.backoff_base_seconds)
-        ):
-            return policy.backoff_max_seconds
-        return min(
-            math.ldexp(policy.backoff_base_seconds, excess_attempts - 1),
-            policy.backoff_max_seconds,
-        )

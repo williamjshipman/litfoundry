@@ -1,12 +1,14 @@
 """Browser regressions for the previously unreachable admin and first-run screens."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from flask_jwt_extended import create_access_token
 from playwright.sync_api import expect
 
+from litfoundry.catalog import AuditEvent
 from tests.browser_fixtures import browser_chromium as browser_chromium
 from tests.browser_fixtures import browser_page as browser_page
 from tests.browser_fixtures import browser_url as browser_url
@@ -204,3 +206,54 @@ def test_browser_system_uses_real_runtime_metadata(
     expect(page.get_by_text(platform.python_version(), exact=True)).to_be_visible()
     expect(page.get_by_text("127.0.0.1", exact=True)).to_be_visible()
     expect(page.get_by_text("Schema and Migration Status")).to_be_visible()
+
+
+def test_browser_audit_page_shows_event_details(app, admin_user_local, browser_page, browser_url):
+    """Admins see who a failed sign-in was for; submitted text cannot pose as markup or fields."""
+    submitted = "<b>mallory</b>, outcome: SUCCESS"
+    long_name = "x" * 256
+    for username in (submitted, long_name):
+        response = app.test_client().post(
+            "/api/v1/auth/login",
+            json={"username": username, "password": "Wrong-Pass-1", "provider": "local"},
+        )
+        assert response.status_code == 401
+    with app.config["DB_SESSION_FACTORY"].session_factory.begin() as session:
+        for action, details in [
+            ("text_event", "Admin opened project 'X'"),
+            ("nested_event", '{"active": false, "checks": ["bind", "search"]}'),
+            ("list_event", '["bind", "search"]'),
+            ("empty_event", None),
+        ]:
+            session.add(
+                AuditEvent(
+                    id=str(uuid4()),
+                    action=action,
+                    resource_type="user",
+                    details=details,
+                    status="success",
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+    page = browser_page
+    _sign_in(page, browser_url)
+    page.goto(browser_url + "/admin/audit")
+    expect(page.get_by_role("columnheader", name="Details", exact=True)).to_be_visible()
+
+    def details_of(text):
+        return page.get_by_role("row").filter(has_text=text).get_by_role("cell").last
+
+    failed = details_of("mallory")
+    expect(failed.locator("div")).to_have_text(
+        [f"identifier: {submitted}", "outcome: UNAUTHENTICATED", "provider: local"]
+    )
+    expect(failed.locator("b")).to_have_count(0)
+    expect(details_of("text_event")).to_have_text("Admin opened project 'X'")
+    expect(details_of("nested_event").locator("div")).to_have_text(
+        ["active: false", 'checks: ["bind","search"]']
+    )
+    expect(details_of("list_event")).to_have_text('["bind","search"]')
+    expect(details_of("empty_event")).to_have_text("")
+    # An unbroken 256-character name wraps instead of pushing the table off screen.
+    expect(details_of(long_name)).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
