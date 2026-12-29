@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import login_test_admin
+from tests.conftest import login_test_admin, report_test_worker
 
 
 @pytest.fixture
@@ -17,6 +17,7 @@ def app_with_initialized_data_root():
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         initialize_data_root(root)
+        report_test_worker(root)
 
         config = {
             "LITFOUNDRY_DATA_ROOT": str(root),
@@ -127,7 +128,7 @@ class TestHealthReadyEndpoint:
         """Test that /ready returns 503 when data root is missing."""
         app, _ = app_with_initialized_data_root
         client = login_test_admin(app, app.test_client())
-        app.config["LITFOUNDRY_DATA_ROOT"] = str(tmp_path / "missing")
+        app.config["DATA_ROOT"] = tmp_path / "missing"
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 503
         assert response.json["status"] == "not_ready"
@@ -136,7 +137,7 @@ class TestHealthReadyEndpoint:
         """Test that /ready returns 503 when catalogue is not initialized."""
         app, _ = app_with_initialized_data_root
         client = login_test_admin(app, app.test_client())
-        app.config["LITFOUNDRY_DATA_ROOT"] = str(tmp_path)
+        app.config["DATA_ROOT"] = tmp_path
         response = client.get("/api/v1/health/ready")
         assert response.status_code == 503
         assert response.json["status"] == "not_ready"
@@ -156,7 +157,7 @@ class TestHealthReadyEndpoint:
         """Test the response structure of /ready on failure."""
         app, _ = app_with_initialized_data_root
         client = login_test_admin(app, app.test_client())
-        app.config["LITFOUNDRY_DATA_ROOT"] = str(tmp_path / "missing")
+        app.config["DATA_ROOT"] = tmp_path / "missing"
         response = client.get("/api/v1/health/ready")
 
         assert response.status_code == 503
@@ -220,7 +221,7 @@ class TestHealthEndpointIntegration:
 
             app, _ = app_with_initialized_data_root
             client = login_test_admin(app, app.test_client())
-            app.config["LITFOUNDRY_DATA_ROOT"] = str(root)
+            app.config["DATA_ROOT"] = root
 
             response = client.get("/api/v1/health/ready")
 

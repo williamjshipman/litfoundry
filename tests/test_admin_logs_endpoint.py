@@ -77,13 +77,13 @@ class TestAdminLogsEndpoint:
     def test_logs_endpoint_without_data_root(self, app):
         """Authenticated admins can diagnose a missing logging root."""
         client = login_test_admin(app, app.test_client())
-        app.config.pop("LITFOUNDRY_DATA_ROOT")
+        app.config["DATA_ROOT"] = None
 
         response = client.get("/api/v1/admin/logs")
         data = response.get_json()
         assert response.status_code == 503
-        assert "logs" in data
-        assert isinstance(data["logs"], list)
+        assert data["code"] == "MAINTENANCE_IN_PROGRESS"
+        assert data["message"] and data["request_id"]
 
     def test_logs_endpoint_limit_parameter_validation(self, tmp_path):
         """Logs endpoint should validate and cap limit parameter."""
@@ -197,11 +197,11 @@ class TestAdminLogsEndpoint:
 
         response = client.get("/api/v1/admin/logs")
 
-        # Should reject the symlink escape attempt with 400 error
-        assert response.status_code == 400
+        # Should refuse the symlink without revealing any path
+        assert response.status_code == 500
         data = response.get_json()
-        assert "error" in data
-        assert "escape" in data["error"].lower() or "validation" in data["error"].lower()
+        assert data["code"] == "INTERNAL_ERROR"
+        assert "outside_litfoundry" not in str(data)
 
         # Verify the outside file content is NOT returned
         response_json = response.get_json()

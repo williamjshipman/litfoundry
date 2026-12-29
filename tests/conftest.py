@@ -28,6 +28,7 @@ def app():
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         initialize_data_root(root)
+        report_test_worker(root)
         config = {
             "LITFOUNDRY_DATA_ROOT": str(root),
             "TESTING": True,
@@ -137,6 +138,18 @@ def login_test_admin(app, client):
     )
     assert response.status_code == 200, response.get_json()
     return client
+
+
+def report_test_worker(root):
+    """Record a live worker, which a healthy installation requires."""
+    from litfoundry.catalog import create_catalog_engine
+    from litfoundry.jobs import JobQueue
+
+    engine = create_catalog_engine(Path(root) / "catalog.sqlite", require_existing=True)
+    try:
+        JobQueue(engine, "test-worker").record_heartbeat()
+    finally:
+        engine.dispose()
 
 
 def create_test_project(engine, owner_user_id):

@@ -330,7 +330,7 @@ class TestJobAPI:
         assert response2.get_json()["status"] == JobStatus.CANCELLED.value
 
     def test_cancel_job_forbidden_for_other_user(self, app_and_client):
-        """Test POST /api/v1/jobs/{job_id}/cancel is forbidden for other user."""
+        """Test POST /api/v1/jobs/{job_id}/cancel hides the job from other users."""
         app, client, engine, tmpdir = app_and_client
 
         # Create two users
@@ -353,7 +353,7 @@ class TestJobAPI:
 
         response = client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_cancel_requires_csrf_and_active_user(self, app_and_client):
         """Cancellation checks the CSRF token and current account state."""

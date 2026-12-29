@@ -18,7 +18,7 @@ import pytest
 from litfoundry.app import create_app
 from litfoundry.config import Config
 from litfoundry.initialization import initialize_data_root
-from tests.conftest import login_test_admin
+from tests.conftest import login_test_admin, report_test_worker
 
 
 class TestServeConfiguration:
@@ -44,6 +44,7 @@ class TestServeConfiguration:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             initialize_data_root(root)
+            report_test_worker(root)
 
             config = {
                 "LITFOUNDRY_DATA_ROOT": str(root),
@@ -198,6 +199,7 @@ class TestServeConfiguration:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             initialize_data_root(root)
+            report_test_worker(root)
 
             # Mock Waitress serve (imported inside start_server function)
             with mock.patch("waitress.serve") as mock_waitress:

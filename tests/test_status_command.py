@@ -7,6 +7,7 @@ from click.testing import CliRunner
 from litfoundry.cli import main
 from litfoundry.initialization import initialize_data_root
 from litfoundry.status import check_status
+from tests.conftest import report_test_worker
 
 
 class TestStatusCommand:
@@ -16,6 +17,7 @@ class TestStatusCommand:
         """Status command should exit 0 for a healthy installation."""
         # Initialize a data root
         initialize_data_root(tmp_path)
+        report_test_worker(tmp_path)
 
         # Run status command
         runner = CliRunner()
@@ -72,6 +74,7 @@ class TestStatusChecking:
     def test_check_status_healthy_data_root(self, tmp_path):
         """check_status should report healthy for initialized root."""
         initialize_data_root(tmp_path)
+        report_test_worker(tmp_path)
 
         result = check_status(tmp_path)
 

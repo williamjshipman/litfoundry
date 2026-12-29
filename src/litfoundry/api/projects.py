@@ -8,28 +8,34 @@ from datetime import datetime, timezone
 from heapq import merge
 from itertools import islice
 from pathlib import Path
-from time import monotonic, sleep, time
+from threading import Lock
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from flask_jwt_extended.exceptions import CSRFError
 from sqlalchemy import and_, func, or_, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import scoped_session
 
 from litfoundry.api.errors import ApiError, catalogue_unavailable_error, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import (
+    check_if_match,
     create_etag,
     parse_offset_pagination,
     parse_pagination_params,
     sign_cursor,
     verify_cursor,
 )
+from litfoundry.api.validation import json_object
 from litfoundry.auth.authorization import AccessLevel, authorize, project_permission
 from litfoundry.catalog.models import AuditEvent, ProjectACL, ProjectDirectory, User
 from litfoundry.filesystem import validate_contained_path
+from litfoundry.jobs.write import BarrierFrozen
 from litfoundry.project_files import StagedProvisioning
+from litfoundry.project_health import flag_if_damaged, is_busy, is_damage
 from litfoundry.project_manifest import ProjectManifest
 from litfoundry.project_migrations import (
     create_project_database,
@@ -41,39 +47,36 @@ from litfoundry.project_migrations import (
 bp = Blueprint("projects", __name__, url_prefix="/api/v1/projects")
 
 # Rate limiting: token bucket per user (30 requests per minute)
-_rate_limit_buckets: dict[str, dict[str, float]] = {}
+_rate_limit_buckets: dict[str, tuple[float, float]] = {}  # Tokens left and when
+_rate_limit_lock = Lock()
 _RATE_LIMIT_TOKENS = 30
 _RATE_LIMIT_WINDOW_SECONDS = 60
 
 
 def _check_rate_limit(user_id: str) -> bool:
     """Check if user has exceeded rate limit for user lookup."""
-    now = time()
+    with _rate_limit_lock:
+        now = monotonic()
+        # A bucket idle for a whole window is full again, the same as no bucket.
+        for idle in [
+            key
+            for key, (_, updated) in _rate_limit_buckets.items()
+            if now - updated >= _RATE_LIMIT_WINDOW_SECONDS
+        ]:
+            del _rate_limit_buckets[idle]
 
-    if user_id not in _rate_limit_buckets:
-        _rate_limit_buckets[user_id] = {"tokens": _RATE_LIMIT_TOKENS, "last_update": now}
-        return True
-
-    bucket = _rate_limit_buckets[user_id]
-    elapsed = now - bucket["last_update"]
-
-    # Refill tokens based on elapsed time
-    bucket["tokens"] = min(
-        _RATE_LIMIT_TOKENS,
-        bucket["tokens"] + (elapsed * _RATE_LIMIT_TOKENS / _RATE_LIMIT_WINDOW_SECONDS),
-    )
-    bucket["last_update"] = now
-
-    if bucket["tokens"] >= 1:
-        bucket["tokens"] -= 1
-        return True
-
-    return False
+        tokens, updated = _rate_limit_buckets.get(user_id, (_RATE_LIMIT_TOKENS, now))
+        refill = (now - updated) * _RATE_LIMIT_TOKENS / _RATE_LIMIT_WINDOW_SECONDS
+        tokens = min(_RATE_LIMIT_TOKENS, tokens + refill)
+        allowed = tokens >= 1
+        _rate_limit_buckets[user_id] = (tokens - 1 if allowed else tokens, now)
+        return allowed
 
 
 def log_admin_project_access(user_id: str, project_id: str):
     """Log admin access to a project to audit_events."""
-    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    # A session of its own: the caller is still reading through the shared one.
+    db_session = current_app.config["DB_SESSION_FACTORY"].session_factory()
     try:
         # Only log for admin users
         user = db_session.query(User).filter_by(id=user_id).first()
@@ -108,7 +111,7 @@ def log_admin_project_access(user_id: str, project_id: str):
     except Exception as e:
         current_app.logger.warning(f"Failed to log admin project access: {str(e)}")
     finally:
-        db_session.remove()
+        db_session.close()
 
 
 def _authenticated_user_id() -> str:
@@ -145,6 +148,42 @@ def _project_summary(
         "created_at": project.created_at,
         "updated_at": project.updated_at,
     }
+
+
+_TEXT_FIELDS = ("description", "objectives", "research_questions")
+
+
+def _project_title(data: dict) -> str:
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 512:
+        raise ApiError(
+            code="VALIDATION_ERROR", status=400, message="Title must contain 1 to 512 characters"
+        )
+    return title.strip()
+
+
+def _project_text(data: dict, field: str) -> str | None:
+    value = data.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ApiError(code="VALIDATION_ERROR", status=400, message=f"{field} must be text")
+    return value
+
+
+def _project_database_error(error: Exception, project_id: str) -> ApiError:
+    """Explain why a project database could not be used, and flag it if it is damaged.
+
+    The caller must not hold the catalogue's write lock.
+    """
+    if is_busy(error):
+        return ApiError("PROJECT_BUSY", 409, "The project is being changed; try again shortly")
+    if is_damage(error):
+        root = Path(current_app.config["DATA_ROOT"])
+        try:
+            flag_if_damaged(current_app.config["write_coordinator"], root, project_id)
+        except (BarrierFrozen, OSError, ValueError, sqlite3.Error, SQLAlchemyError):
+            # Housekeeping finds the damage later; this request fails either way.
+            current_app.logger.exception("Could not record damage to project %s", project_id)
+    return ApiError("CONFLICT", 409, "Project unavailable", {"detail": "PROJECT_UNAVAILABLE"})
 
 
 @bp.route("", methods=["GET"])
@@ -287,20 +326,8 @@ def create_project():
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             raise ApiError(code="VALIDATION_ERROR", status=400, message="Expected a JSON object")
-        title = data.get("title")
-        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 512:
-            raise ApiError(
-                code="VALIDATION_ERROR",
-                status=400,
-                message="Title must contain 1 to 512 characters",
-            )
-        title = title.strip()
-        metadata = {}
-        for field in ("description", "objectives", "research_questions"):
-            value = data.get(field)
-            if value is not None and not isinstance(value, str):
-                raise ApiError(code="VALIDATION_ERROR", status=400, message=f"{field} must be text")
-            metadata[field] = value
+        title = _project_title(data)
+        metadata = {field: _project_text(data, field) for field in _TEXT_FIELDS}
 
         root = current_app.config.get("DATA_ROOT")
         if not root:
@@ -411,7 +438,6 @@ def get_project(project_id: str):
             message="Password change required",
             details={"detail": "PASSWORD_CHANGE_REQUIRED"},
         )
-    log_admin_project_access(get_jwt_identity(), project_id)
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
         project = db_session.query(ProjectDirectory).filter_by(id=project_id).first()
@@ -440,31 +466,143 @@ def get_project(project_id: str):
             if row is None:
                 raise ValueError("Project metadata not found")
         except (OSError, ValueError, sqlite3.Error) as e:
-            raise ApiError(
-                code="CONFLICT",
-                status=409,
-                message="Project unavailable",
-                details={"detail": "PROJECT_UNAVAILABLE"},
-            ) from e
+            raise _project_database_error(e, project_id) from e
         user_id = get_jwt_identity()
-        role = (
-            db_session.query(ProjectACL.role)
-            .filter_by(user_id=user_id, project_id=project.id)
-            .scalar()
+        log_admin_project_access(user_id, project_id)
+        return _project_details(
+            db_session, project, user_id, dict(zip(_TEXT_FIELDS, row[:3])), row[3]
         )
-        response = jsonify(
-            {
-                **_project_summary(project, project.owner.username, user_id, role),
-                "description": row[0],
-                "objectives": row[1],
-                "research_questions": row[2],
-                "revision": row[3],
-            }
-        )
-        response.headers["ETag"] = create_etag(row[3])
-        return response
     finally:
         db_session.remove()
+
+
+def _project_details(db_session, project, user_id, metadata, revision):
+    """Build the response that describes one project, with its revision as the ETag."""
+    role = (
+        db_session.query(ProjectACL.role).filter_by(user_id=user_id, project_id=project.id).scalar()
+    )
+    response = jsonify(
+        {
+            **_project_summary(project, project.owner.username, user_id, role),
+            **metadata,
+            "revision": revision,
+            "access_level": request.project_decision.level.value,  # type: ignore[attr-defined]
+        }
+    )
+    response.headers["ETag"] = create_etag(revision)
+    return response
+
+
+@bp.route("/<project_id>", methods=["PATCH"])
+@project_permission(AccessLevel.EDITOR)
+@mutating_route(project_scoped=True)
+def update_project(project_id: str):
+    """Change a project's title, description, objectives or research questions.
+
+    Requires edit rights and an If-Match header with the current revision.
+    """
+    data = json_object()
+    changes: dict[str, str | None] = {
+        field: _project_text(data, field) for field in _TEXT_FIELDS if field in data
+    }
+    if "title" in data:
+        changes["title"] = _project_title(data)
+    if not changes:
+        raise ApiError("VALIDATION_ERROR", 400, "No project details to change")
+
+    user_id = get_jwt_identity()
+    db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
+    try:
+        project = db_session.get(ProjectDirectory, project_id)
+        if project is None:
+            raise ApiError(code="NOT_FOUND", status=404, message="Project not found")
+        root = Path(current_app.config["DATA_ROOT"])
+        try:
+            path = validate_contained_path(root, Path(project.relative_path) / "project.sqlite")
+            with closing(
+                sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
+            ) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN IMMEDIATE")
+                return _save_project_details(conn, db_session, project_id, user_id, changes)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            db_session.rollback()
+            raise _project_database_error(error, project_id) from error
+    finally:
+        db_session.remove()
+
+
+def _save_project_details(conn, db_session, project_id, user_id, changes):
+    """Save details in the project database and the catalogue, or in neither."""
+    # Access may have changed since the request was admitted.
+    db_session.execute(text("BEGIN IMMEDIATE"))
+    db_session.expire_all()
+    project = db_session.get(ProjectDirectory, project_id)
+    user = db_session.get(User, user_id)
+    if not user or not authorize(user, project_id, db_session()).allows_action(AccessLevel.EDITOR):
+        raise ApiError(code="FORBIDDEN", status=403, message="Requires editor access or higher")
+    if project.state_code != "ready":
+        detail = "PROJECT_ARCHIVED" if project.state_code == "archived" else "PROJECT_UNAVAILABLE"
+        raise ApiError("CONFLICT", 409, "Project unavailable for changes", {"detail": detail})
+
+    row = conn.execute(
+        "SELECT title, description, objectives, research_questions, revision, updated_at "
+        "FROM project_info WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Project metadata not found")
+    revision = row["revision"]
+    if not check_if_match(revision):
+        raise ApiError(
+            "CONFLICT",
+            409,
+            "The project was changed by someone else, or the request names no revision",
+            {"current_etag": create_etag(revision), "revision": revision},
+        )
+
+    old = dict(row)
+    new = {**old, **changes}
+    if new == old and new["title"] == project.title:
+        return _project_details(
+            db_session, project, user_id, {field: old[field] for field in _TEXT_FIELDS}, revision
+        )
+
+    def store(values, next_revision, updated_at):
+        conn.execute(
+            "UPDATE project_info SET title = ?, description = ?, objectives = ?, "
+            "research_questions = ?, revision = ?, updated_at = ? WHERE id = ?",
+            (
+                values["title"],
+                *(values[field] for field in _TEXT_FIELDS),
+                next_revision,
+                updated_at,
+                project_id,
+            ),
+        )
+
+    now = datetime.now(timezone.utc)
+    revision += 1
+    store(new, revision, now.strftime("%Y-%m-%d %H:%M:%S.%f"))
+    fields = sorted(field for field in changes if new[field] != old[field])
+    project.title = new["title"]
+    project.updated_at = now
+    _lifecycle_audit(
+        db_session, user_id, project_id, "project_updated", {"fields": fields, "revision": revision}
+    )
+    db_session.flush()
+    response = _project_details(
+        db_session, project, user_id, {field: new[field] for field in _TEXT_FIELDS}, revision
+    )
+    conn.execute("COMMIT")
+    try:
+        db_session.commit()
+    except BaseException:
+        # Restore the details under a newer revision, because someone may already
+        # have read the one that is being withdrawn.
+        store(old, revision + 1, old["updated_at"])
+        raise
+    return response
 
 
 def _lifecycle_owner(db_session, project_id):
@@ -523,6 +661,7 @@ def _project_busy(db_session, project_id) -> bool:
 
 
 def _set_archive_state(project_id: str, target: str):
+    current_app.config["write_coordinator"].reclaim_abandoned_writers()
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
         # Serialize lifecycle transitions against job claims and writer registration.
@@ -582,6 +721,7 @@ def delete_project(project_id: str):
         raise ApiError(
             code="VALIDATION_ERROR", status=400, message="Explicit confirmation required"
         )
+    current_app.config["write_coordinator"].reclaim_abandoned_writers()
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
     try:
         db_session.execute(text("BEGIN IMMEDIATE"))
@@ -815,9 +955,11 @@ def update_sharing(project_id: str):
                 status=409,
                 message="Project unavailable for sharing changes",
                 details={
-                    "detail": "PROJECT_ARCHIVED"
-                    if project.state_code == "archived"
-                    else "PROJECT_UNAVAILABLE"
+                    "detail": (
+                        "PROJECT_ARCHIVED"
+                        if project.state_code == "archived"
+                        else "PROJECT_UNAVAILABLE"
+                    )
                 },
             )
 
@@ -1065,9 +1207,7 @@ def get_audit_events(project_id: str):
                     else []
                 )
         except (OSError, ValueError, sqlite3.Error) as exc:
-            raise ApiError(
-                "CONFLICT", 409, "Project unavailable", {"detail": "PROJECT_UNAVAILABLE"}
-            ) from exc
+            raise _project_database_error(exc, project_id) from exc
 
         return jsonify(
             {
@@ -1137,14 +1277,13 @@ def lookup_users():
 
         # Search for enabled users
         # Match username or display name (case-insensitive)
-        term_lower = query_term.lower()
         results = (
             db_session.query(User)
             .filter(
                 User.active.is_(True),
                 or_(
-                    User.username_normalized.ilike(f"%{term_lower}%"),
-                    User.username.ilike(f"%{query_term}%"),
+                    User.username_normalized.icontains(query_term, autoescape=True),
+                    User.username.icontains(query_term, autoescape=True),
                 ),
             )
             .limit(limit)
@@ -1217,14 +1356,14 @@ def _set_quarantine_state(project_id: str, target: str):
 
 
 @admin_bp.route("/<project_id>/quarantine", methods=["POST"])
-@mutating_route()
+@mutating_route(admin_only=True)
 def quarantine_project(project_id: str):
     """Admin: Quarantine a project."""
     return _set_quarantine_state(project_id, "quarantined")
 
 
 @admin_bp.route("/<project_id>/release", methods=["POST"])
-@mutating_route()
+@mutating_route(admin_only=True)
 def release_project(project_id: str):
     """Admin: Release a quarantined project after repair."""
     return _set_quarantine_state(project_id, "ready")
@@ -1247,9 +1386,11 @@ def _transfer_project(project_id: str, admin_only: bool):
                 status=409,
                 message="Project unavailable",
                 details={
-                    "detail": "PROJECT_ARCHIVED"
-                    if project.state_code == "archived"
-                    else "PROJECT_UNAVAILABLE"
+                    "detail": (
+                        "PROJECT_ARCHIVED"
+                        if project.state_code == "archived"
+                        else "PROJECT_UNAVAILABLE"
+                    )
                 },
             )
         data = request.get_json(silent=True)
@@ -1286,7 +1427,7 @@ def transfer_project(project_id: str):
 
 
 @admin_bp.route("/<project_id>/transfer-to", methods=["POST"])
-@mutating_route()
+@mutating_route(admin_only=True)
 def admin_transfer_project(project_id: str):
     """Admin-only compatibility route for ownership transfer."""
     return _transfer_project(project_id, admin_only=True)
@@ -1294,7 +1435,7 @@ def admin_transfer_project(project_id: str):
 
 @admin_bp.route("/transfer-all", methods=["POST"])
 @admin_users_bp.route("/<user_id>/transfer-projects", methods=["POST"])
-@mutating_route()
+@mutating_route(admin_only=True)
 def transfer_all_user_projects(user_id: str | None = None):
     """Administrator: Transfer all projects in one audited transaction."""
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])

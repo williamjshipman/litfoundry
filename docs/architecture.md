@@ -115,6 +115,8 @@ Jobs are stored in the `jobs` table in the catalogue database:
 - **Lease Duration:** 60 seconds
 - **Heartbeat:** Worker renews lease every 10 seconds (separate daemon thread)
 - **Expiry:** Unclaimed leases (stale workers) auto-reclaimed on next `claim()` call
+- **Worker heartbeat:** Every worker, busy or idle, reports to `worker_heartbeats`. Status and readiness fail if none is live
+- **Backoff:** A job that failed with a retryable error waits 5 seconds, doubling with each attempt up to 15 minutes
 - **Retry:** Expired jobs increment attempt, move back to `queued` (if retryable), or `failed` (if max attempts reached)
 
 ### Job Concurrency Limits
@@ -233,7 +235,7 @@ Stored in `active_writers` table:
 
 **Registration:** Each write unit (job or interactive) registers before opening transaction
 **Unregistration:** Automatically on context exit
-**Cleanup:** Expired rows cleaned by barrier freeze logic
+**Cleanup:** Each registration is backed by a file lock that the operating system releases when the process dies. Registrations without a live lock are reclaimed automatically, so a slow writer is never mistaken for a dead one. `litfoundry recover --offline` clears what remains after stopping every process
 
 ### Exempt Operational Writes
 
@@ -362,8 +364,9 @@ Jobs recheck permissions:
 **Responses:**
 - 200 OK: Job details
 - 202 Accepted: Job created/cancelled (async operation)
-- 404 Not Found: Job not accessible
-- 403 Forbidden: Permission denied
+- 403 Forbidden: The caller can see the job but may not cancel it
+- 404 Not Found: Job missing or not visible to the caller
+- 409 Conflict: The job to cancel already completed or failed (detail `JOB_FINISHED`)
 
 ### Admin Endpoints
 
@@ -376,6 +379,8 @@ Jobs recheck permissions:
 
 - `litfoundry worker` - Start a worker process
 - `litfoundry supervise --workers N` - Start server + N workers with management
+- `litfoundry reconcile` - Repair interrupted project operations
+- `litfoundry recover --offline` - Clear locks left by a crash, after stopping every process
 - `litfoundry status` - Check system health including queue status
 - `litfoundry migrate` - Run catalogue and project database migrations (uses system lease)
 

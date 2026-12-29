@@ -1,6 +1,5 @@
 """Health check endpoints."""
 
-import os
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request
@@ -28,7 +27,8 @@ def ready():
     - Data root is initialized
     - Configuration is valid
 
-    This endpoint requires admin privileges. Unauthenticated requests return 401.
+    This endpoint requires admin privileges. Other requests return 403, or 401 for
+    an expired or revoked session.
     """
     # Require admin authorization
     from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
@@ -63,10 +63,10 @@ def ready():
     # administrator authorization above has completed.
     from litfoundry.status import check_status
 
-    root = current_app.config.get("LITFOUNDRY_DATA_ROOT")
+    root = current_app.config.get("DATA_ROOT")
     if not root:
         return jsonify({"status": "not_ready", "reason": "Data root not configured"}), 503
-    result = check_status(Path(os.path.expandvars(str(root))))
+    result = check_status(Path(root))
 
     # Configuration is explicitly allowlisted; never dump app.config.
     def config_list(key: str) -> list[str]:
@@ -80,11 +80,13 @@ def ready():
         "database": result["database"],
         "runMode": current_app.config.get("LITFOUNDRY_RUN_MODE") or "not configured",
         "hostname": request.host,
-        "environment": "testing"
-        if current_app.testing
-        else "development"
-        if current_app.debug
-        else "production",
+        "environment": (
+            "testing"
+            if current_app.testing
+            else "development"
+            if current_app.debug
+            else "production"
+        ),
         "trustedProxies": config_list("LITFOUNDRY_TRUSTED_PROXIES"),
         "allowedHosts": config_list("LITFOUNDRY_ALLOWED_HOSTS"),
         "port": current_app.config.get("LITFOUNDRY_PORT"),
@@ -103,4 +105,4 @@ def ready():
             "migrations": result["migrations"],
             **({"reason": "; ".join(failures)} if failures else {}),
         }
-    ), 200 if ready_status else 503
+    ), (200 if ready_status else 503)

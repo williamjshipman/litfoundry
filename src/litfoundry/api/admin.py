@@ -9,10 +9,11 @@ from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from sqlalchemy.orm import scoped_session
 
-from litfoundry.api.errors import ApiError, get_or_create_request_id
+from litfoundry.api.errors import ApiError, catalogue_unavailable_error, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.pagination import parse_offset_pagination
-from litfoundry.api.validation import json_object, require_object, string_field
+from litfoundry.api.validation import integer_field, json_object, require_object, string_field
+from litfoundry.auth.ad_provider import binary_sid_filter
 from litfoundry.auth.password_policy import minimum_password_length, validate_password
 from litfoundry.auth.sessions import get_or_create_auth_settings, revoke_user_sessions
 from litfoundry.auth.throttle_policy import load_throttle_policy, validate_throttle_policy
@@ -34,6 +35,14 @@ def require_admin():
             raise ApiError(code="FORBIDDEN", status=403, message="Admin access required")
     finally:
         db_session.remove()
+
+
+def _require_valid_sid(sid: str) -> None:
+    """Refuse a SID that could never match a directory account."""
+    try:
+        binary_sid_filter(sid)
+    except ValueError as exc:
+        raise ApiError(code="VALIDATION_ERROR", status=400, message=str(exc)) from exc
 
 
 def log_audit_event(
@@ -167,30 +176,14 @@ def update_auth_settings():
             settings.password_policy_json = json.dumps(data["password_policy"])
 
         if "access_token_minutes" in data:
-            try:
-                minutes = int(data["access_token_minutes"])
-                if minutes < 1 or minutes > 60 * 24:  # 1 minute to 1 day
-                    raise ValueError("access_token_minutes must be between 1 and 1440")
-                settings.access_token_minutes = minutes
-            except (TypeError, ValueError) as e:
-                raise ApiError(
-                    code="VALIDATION_ERROR",
-                    status=400,
-                    message=f"Invalid access_token_minutes: {str(e)}",
-                )
+            settings.access_token_minutes = integer_field(
+                data, "access_token_minutes", minimum=1, maximum=60 * 24
+            )
 
         if "refresh_token_hours" in data:
-            try:
-                hours = int(data["refresh_token_hours"])
-                if hours < 1 or hours > 365 * 24:  # 1 hour to 1 year
-                    raise ValueError("refresh_token_hours must be between 1 and 8760")
-                settings.refresh_token_hours = hours
-            except (TypeError, ValueError) as e:
-                raise ApiError(
-                    code="VALIDATION_ERROR",
-                    status=400,
-                    message=f"Invalid refresh_token_hours: {str(e)}",
-                )
+            settings.refresh_token_hours = integer_field(
+                data, "refresh_token_hours", minimum=1, maximum=365 * 24
+            )
 
         if "throttle_policy" in data:
             throttle_policy = require_object(data["throttle_policy"], "throttle_policy")
@@ -422,9 +415,7 @@ def create_user():
             samaccountname = string_field(data, "samaccountname").strip().lower() or None
             guid = string_field(data, "guid") or None
 
-            # Validate SID format (basic check: starts with S-1-)
-            if not sid.startswith("S-1-"):
-                raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid SID format")
+            _require_valid_sid(sid)
 
             # Check for duplicate SID (collision)
             existing_binding = db_session.query(DirectoryIdentityBinding).filter_by(sid=sid).first()
@@ -446,9 +437,11 @@ def create_user():
 
             username_normalized = username.lower()
 
-            # Check if a user with this username already exists (any account type)
+            # Local and directory accounts are separate sign-in namespaces.
             existing_user = (
-                db_session.query(User).filter_by(username_normalized=username_normalized).first()
+                db_session.query(User)
+                .filter_by(account_type="active_directory", username_normalized=username_normalized)
+                .first()
             )
 
             if existing_user:
@@ -564,6 +557,13 @@ def update_user(user_id):
         if not user:
             raise ApiError(code="NOT_FOUND", status=404, message="User not found")
 
+        if "conversion" in data:
+            raise ApiError(
+                code="VALIDATION_ERROR",
+                status=400,
+                message="Converting between local and directory accounts is not available yet",
+            )
+
         # Handle AD rebinding
         if "rebind" in data:
             from litfoundry.catalog import DirectoryIdentityBinding
@@ -585,68 +585,50 @@ def update_user(user_id):
             new_upn = string_field(rebind_data, "upn").strip().lower()
             new_sam = string_field(rebind_data, "samaccountname").strip().lower()
 
-            # Validate SID format
-            if not new_sid.startswith("S-1-"):
-                raise ApiError(code="VALIDATION_ERROR", status=400, message="Invalid SID format")
+            _require_valid_sid(new_sid)
 
-            # Check for duplicate SID (collision) - only if different from current
-            existing_binding = (
-                db_session.query(DirectoryIdentityBinding).filter_by(user_id=user.id).first()
+            binding = db_session.query(DirectoryIdentityBinding).filter_by(user_id=user.id).first()
+            old_sid = binding.sid if binding else None
+            if new_sid != old_sid:
+                collision = (
+                    db_session.query(DirectoryIdentityBinding).filter_by(sid=new_sid).first()
+                )
+                if collision:
+                    raise ApiError(
+                        code="DUPLICATE_SID",
+                        status=409,
+                        message="This SID is already bound to another user",
+                    )
+
+            now = datetime.now(timezone.utc)
+            if binding is None:
+                # Removing the AD configuration removes bindings but keeps users.
+                binding = DirectoryIdentityBinding(id=str(uuid4()), user_id=user.id, created_at=now)
+                db_session.add(binding)
+            binding.sid = new_sid
+            binding.upn_normalized = new_upn or binding.upn_normalized
+            binding.samaccountname_normalized = new_sam or binding.samaccountname_normalized
+            binding.updated_at = now
+            user.updated_at = now
+            if new_sid != old_sid:
+                # Sessions belong to the previous directory identity.
+                binding.guid = None
+                user.session_version += 1
+                db_session.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update(
+                    {"revoked_at": now}, synchronize_session=False
+                )
+            details = {"old_sid": old_sid, "new_sid": new_sid}
+            for field, value in (("upn", new_upn), ("samaccountname", new_sam)):
+                if value:
+                    details[field] = value
+            db_session.commit()
+
+            log_audit_event(
+                action="rebind_user_ad",
+                resource_type="user",
+                resource_id=user_id,
+                details=json.dumps(details),
             )
-            if existing_binding:
-                if new_sid != existing_binding.sid:
-                    # New SID - check for collisions
-                    collision = (
-                        db_session.query(DirectoryIdentityBinding).filter_by(sid=new_sid).first()
-                    )
-                    if collision:
-                        raise ApiError(
-                            code="DUPLICATE_SID",
-                            status=409,
-                            message="This SID is already bound to another user",
-                        )
-
-                    # Update the binding with new SID
-                    old_sid = existing_binding.sid
-                    existing_binding.sid = new_sid
-                    existing_binding.upn_normalized = new_upn or existing_binding.upn_normalized
-                    existing_binding.samaccountname_normalized = (
-                        new_sam or existing_binding.samaccountname_normalized
-                    )
-                    existing_binding.updated_at = datetime.now(timezone.utc)
-                    db_session.add(existing_binding)
-
-                    # Revoke all sessions for this user (SID changed)
-                    user.session_version += 1
-                    user.updated_at = datetime.now(timezone.utc)
-                    db_session.add(user)
-                    db_session.commit()
-
-                    revoke_user_sessions(user_id, db_session)
-
-                    # Log audit event
-                    log_audit_event(
-                        action="rebind_user_ad",
-                        resource_type="user",
-                        resource_id=user_id,
-                        details=json.dumps({"old_sid": old_sid, "new_sid": new_sid}),
-                    )
-
-                    return jsonify(
-                        {
-                            "id": user.id,
-                            "username": user.username,
-                            "account_type": user.account_type,
-                            "role": user.role,
-                            "active": user.active,
-                            "sid": new_sid,
-                            "last_login_at": user.last_login_at.isoformat()
-                            if user.last_login_at
-                            else None,
-                            "created_at": user.created_at.isoformat(),
-                            "updated_at": user.updated_at.isoformat(),
-                        }
-                    ), 200
 
             return jsonify(
                 {
@@ -655,6 +637,7 @@ def update_user(user_id):
                     "account_type": user.account_type,
                     "role": user.role,
                     "active": user.active,
+                    "sid": new_sid,
                     "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
                     "created_at": user.created_at.isoformat(),
                     "updated_at": user.updated_at.isoformat(),
@@ -666,8 +649,8 @@ def update_user(user_id):
         if "active" in data and not isinstance(data["active"], bool):
             raise ApiError("VALIDATION_ERROR", 400, "active must be boolean")
 
-        # Admin cannot be disabled or role changed through PATCH
-        if user.role == "admin" and user.username == "admin":
+        # Only one admin exists; it cannot be disabled or demoted
+        if user.role == "admin":
             if "active" in data and not data["active"]:
                 raise ApiError(
                     code="FORBIDDEN", status=403, message="Cannot disable the admin account"
@@ -1011,107 +994,63 @@ def logs():
 
     Returns:
     - logs: Array of log entries (JSON objects)
-    - total: Total number of entries in log file
+    - total: Total number of entries in the current log files
     - filtered: Number of entries matching filters
 
     """
     require_admin()
 
+    level_filter = request.args.get("level", "").upper()
+    process_filter = request.args.get("process", "")
+    request_id_filter = request.args.get("request_id", "")
+    job_id_filter = request.args.get("job_id", "")
+
     try:
-        # Get query parameters
-        level_filter = request.args.get("level", "").upper()
-        process_filter = request.args.get("process", "")
-        request_id_filter = request.args.get("request_id", "")
-        job_id_filter = request.args.get("job_id", "")
+        limit = max(1, min(int(request.args.get("limit", 100)), 1000))
+    except (ValueError, TypeError):
+        limit = 100
 
-        try:
-            limit = int(request.args.get("limit", 100))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 100
+    data_root = current_app.config.get("DATA_ROOT")
+    if not data_root:
+        raise catalogue_unavailable_error()
 
-        # Get log file path
-        data_root = current_app.config.get("LITFOUNDRY_DATA_ROOT")
-        if not data_root:
-            return jsonify(
-                {"error": "Data root not configured", "logs": [], "total": 0, "filtered": 0}
-            ), 503
-
-        data_root_path = Path(data_root)
-
-        # Validate that the log file is contained within data_root
-        # (protects against symlink escapes)
-        try:
-            log_file = validate_contained_path(data_root_path, Path("logs") / "litfoundry.log")
-        except ValueError as e:
-            return jsonify(
-                {
-                    "error": f"Path validation failed: {str(e)}",
-                    "logs": [],
-                    "total": 0,
-                    "filtered": 0,
-                }
-            ), 400
-
-        if not log_file.exists():
-            return jsonify({"logs": [], "total": 0, "filtered": 0, "limit": limit}), 200
-
-        # Read and parse logs
-        logs_list = []
-        total = 0
-        filtered = 0
-
-        try:
-            with open(log_file, "r") as f:
-                # Read lines in reverse to get most recent first
-                all_lines = f.readlines()
-                all_lines.reverse()
-
-                for line in all_lines:
-                    line = line.strip()
-                    if not line:
-                        continue
-
+    entries = []
+    try:
+        # Each process writes its own file, because they cannot share a rotating one.
+        for path in sorted((Path(data_root) / "logs").glob("litfoundry*.log")):
+            # Refuse symlinks that would expose files outside the data root.
+            log_file = validate_contained_path(Path(data_root), Path("logs") / path.name)
+            with open(log_file, encoding="utf-8", errors="replace") as f:
+                for line in f:
                     try:
                         entry = json.loads(line)
-                        total += 1
-
-                        # Apply filters
-                        if level_filter and entry.get("level", "").upper() != level_filter:
-                            continue
-
-                        if process_filter and entry.get("process", "") != process_filter:
-                            continue
-
-                        if request_id_filter and entry.get("request_id", "") != request_id_filter:
-                            continue
-
-                        if job_id_filter and entry.get("job_id", "") != job_id_filter:
-                            continue
-
-                        filtered += 1
-                        logs_list.append(entry)
-
-                        # Stop if we've collected enough
-                        if len(logs_list) >= limit:
-                            break
                     except json.JSONDecodeError:
-                        # Skip malformed lines
-                        continue
-        except IOError as e:
-            return jsonify(
-                {
-                    "error": f"Could not read log file: {str(e)}",
-                    "logs": [],
-                    "total": 0,
-                    "filtered": 0,
-                }
-            ), 500
+                        continue  # Skip malformed or half-written lines
+                    if isinstance(entry, dict):
+                        entries.append(entry)
+    except (OSError, ValueError):
+        current_app.logger.exception("Could not read the log files")
+        raise ApiError(
+            code="INTERNAL_ERROR", status=500, message="Could not read the log files"
+        ) from None
 
-        return jsonify(
-            {"logs": logs_list, "total": total, "filtered": filtered, "limit": limit}
-        ), 200
-    except Exception as e:
-        return jsonify(
-            {"error": f"Unexpected error: {str(e)}", "logs": [], "total": 0, "filtered": 0}
-        ), 500
+    matching = [
+        entry
+        for entry in entries
+        if (not level_filter or str(entry.get("level", "")).upper() == level_filter)
+        and (not process_filter or entry.get("process") == process_filter)
+        and (not request_id_filter or entry.get("request_id") == request_id_filter)
+        and (not job_id_filter or entry.get("job_id") == job_id_filter)
+    ]
+    # Newest first; reversing before the stable sort keeps same-time entries in order.
+    matching.reverse()
+    matching.sort(key=lambda entry: str(entry.get("timestamp", "")), reverse=True)
+
+    return jsonify(
+        {
+            "logs": matching[:limit],
+            "total": len(entries),
+            "filtered": len(matching),
+            "limit": limit,
+        }
+    ), 200

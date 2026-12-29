@@ -67,7 +67,9 @@ export default {
           let returnPath = '/';
           try {
             const destination = new URL(requested, window.location.origin);
+            // A path that normalizes to "//host" would be read as another site.
             if (requested.startsWith('/') && destination.origin === window.location.origin &&
+                !destination.pathname.startsWith('//') &&
                 destination.pathname !== '/sign-in') {
               returnPath = destination.pathname + destination.search + destination.hash;
             }

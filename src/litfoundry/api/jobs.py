@@ -9,9 +9,11 @@ from sqlalchemy.orm import Session
 from werkzeug.exceptions import NotFound
 
 from litfoundry.api.errors import ApiError, catalogue_unavailable_error
+from litfoundry.api.middleware import mutating_route
 from litfoundry.auth.authorization import AccessLevel, authorize
 from litfoundry.catalog.models import User
 from litfoundry.jobs.queue import JobQueue
+from litfoundry.jobs.types import Job, JobStatus
 
 jobs_bp = Blueprint("jobs", __name__, url_prefix="/api/v1/jobs")
 
@@ -78,6 +80,19 @@ def user_has_project_access(user_id: str, project_id: str, required_role: str = 
         )
 
 
+def _visible_job(queue: JobQueue, job_id: str, user_id: str, user_role: str) -> Job:
+    """Return a job the caller may see: their own, their project's, or any for an admin."""
+    job = queue.get_job(job_id)
+    if job is None or not (
+        job.user_id == user_id
+        or user_role == "admin"
+        or (job.project_id and user_has_project_access(user_id, job.project_id, "viewer"))
+    ):
+        # The same answer for both, so that nobody can discover others' jobs.
+        raise NotFound("Job not found")
+    return job
+
+
 @jobs_bp.route("", methods=["GET"])
 @jwt_required()
 def list_jobs():
@@ -137,22 +152,7 @@ def get_job(job_id: str):
     """
     user_id = get_jwt_identity()
     user_role = get_user_role(user_id)
-    queue = get_job_queue()
-
-    job = queue.get_job(job_id)
-    if not job:
-        raise NotFound("Job not found")
-
-    # Check access: requester, project access, or admin
-    is_owner = user_id == job.user_id
-    is_admin = user_role == "admin"
-    has_project_access = False
-
-    if job.project_id:
-        has_project_access = user_has_project_access(user_id, job.project_id, "viewer")
-
-    if not (is_owner or is_admin or has_project_access):
-        raise NotFound("Job not found")
+    job = _visible_job(get_job_queue(), job_id, user_id, user_role)
 
     return jsonify(
         {
@@ -198,20 +198,27 @@ def get_queue_health():
 
 
 @jobs_bp.route("/<job_id>/cancel", methods=["POST"])
-@jwt_required()
+@mutating_route()
 def cancel_job(job_id: str):
-    """Request cancellation; only the requester or administrator can cancel."""
+    """Request cancellation; only the requester or administrator can cancel.
+
+    Repeating the request succeeds. A job that already finished is refused with
+    409 CONFLICT, because nothing is left to cancel.
+    """
     user_id = get_jwt_identity()
     user_role = get_user_role(user_id)
     queue = get_job_queue()
-    job = queue.get_job(job_id)
-    if job is None:
-        raise NotFound("Job not found")
+    job = _visible_job(queue, job_id, user_id, user_role)
     if job.user_id != user_id and user_role != "admin":
         raise ApiError(code="FORBIDDEN", status=403, message="Job cancellation is not permitted")
 
     queue.cancel_job(job_id)
-    job = queue.get_job(job_id)
-    if job is None:
-        raise NotFound("Job not found")
+    job = _visible_job(queue, job_id, user_id, user_role)
+    if job.status not in (JobStatus.CANCELLING, JobStatus.CANCELLED):
+        raise ApiError(
+            code="CONFLICT",
+            status=409,
+            message="The job has already finished",
+            details={"detail": "JOB_FINISHED", "status": job.status.value},
+        )
     return accepted_response(job_id, job.status.value, f"/api/v1/jobs/{job_id}")

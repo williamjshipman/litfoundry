@@ -8,6 +8,12 @@ import { h, ref } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
 
 import { apiClient } from '/frontend/js/api-client.js';
 
+const failureReasons = {
+  DirectoryConnectionError: 'could not connect',
+  DirectoryBindError: 'service account was refused',
+  DirectorySearchError: 'search failed',
+};
+
 export default {
   name: 'AdminAuthenticationPage',
   setup() {
@@ -65,7 +71,13 @@ export default {
       testError.value = '';
       testResults.value = null;
       try {
-        testResults.value = await apiClient.post('/admin/ad-directory/test');
+        // A failed test answers 400 and still describes every controller.
+        const result = await apiClient.post('/admin/ad-directory/test', {}, {
+          validateStatus: status => status === 200 || status === 400,
+        });
+        if (result.checks) testResults.value = result;
+        else testError.value = result.message || 'Connection test failed';
+        // A failed test turns Active Directory off, so show the current state.
         await loadAdConfig();
       } catch (err) {
         testError.value = err.message || 'Connection test failed';
@@ -226,7 +238,8 @@ export default {
               testResults.value.checks && h('div', { class: 'space-y-1' }, [
                 h('strong', 'Domain Controllers:'),
                 testResults.value.checks.map(ctrl =>
-                  h('p', { class: 'ml-4' }, ctrl.controller + ': ' + (ctrl.success ? 'Passed' : 'Failed'))
+                  h('p', { key: ctrl.controller, class: 'ml-4' }, ctrl.controller + ': ' +
+                    (ctrl.success ? 'Passed' : failureReasons[ctrl.error] || 'Failed'))
                 ),
               ]),
             ]),

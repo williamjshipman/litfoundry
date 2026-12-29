@@ -5,7 +5,6 @@
  */
 
 import { createApp, h, ref, onMounted, defineComponent } from '/frontend/vendor/vue.runtime.esm-browser.prod.js';
-import { Router } from '/frontend/js/router.js';
 import { apiClient } from '/frontend/js/api-client.js';
 import HomePage from '/frontend/js/pages/home-page.js';
 import SignInPage from '/frontend/js/pages/sign-in-page.js';
@@ -43,8 +42,7 @@ const RouterComponent = defineComponent({
     const currentRoute = ref(null);
     const currentComponent = ref(null);
     const routeParams = ref({});
-    const router = new Router();
-    
+
     // Update the current component based on the route
     const updateRoute = async () => {
       const path = window.location.pathname;
@@ -118,22 +116,51 @@ const RouterComponent = defineComponent({
  */
 const AppShell = defineComponent({
   setup() {
+    const signedIn = ref(false);
     const isAdmin = ref(false);
+    const signOutError = ref('');
+    const signingOut = ref(false);
+
+    const loadAccount = () => apiClient.get('/auth/me', { _skipAuthRefresh: true });
+
+    const signOut = async () => {
+      signingOut.value = true;
+      signOutError.value = '';
+      try {
+        await apiClient.post('/auth/logout');
+        window.location.href = '/sign-in';
+      } catch (err) {
+        // Without an answer the session may still be open, so do not pretend otherwise.
+        signOutError.value = 'Sign-out failed: ' + err.message;
+        signingOut.value = false;
+      }
+    };
+
     onMounted(async () => {
-      if (apiClient.getCSRFToken()) {
-        try {
-          const account = await apiClient.get('/auth/me', { _skipAuthRefresh: true });
-          isAdmin.value = account.role === 'admin' || account.user?.role === 'admin';
-        } catch {
-          // Individual protected screens handle authentication errors.
-        }
+      if (!apiClient.getCSRFToken() && !apiClient.getCSRFToken(true)) return;
+      try {
+        const account = await loadAccount().catch(async (err) => {
+          if (err.status !== 401 || !apiClient.getCSRFToken(true)) throw err;
+          await apiClient.refreshSession();
+          return loadAccount();
+        });
+        signedIn.value = true;
+        isAdmin.value = account.role === 'admin' || account.user?.role === 'admin';
+      } catch {
+        // Individual protected screens handle authentication errors.
       }
     });
-    return () => renderShell(isAdmin.value);
+    return () => renderShell({
+      signedIn: signedIn.value,
+      isAdmin: isAdmin.value,
+      signingOut: signingOut.value,
+      signOutError: signOutError.value,
+      signOut,
+    });
   },
 });
 
-function renderShell(isAdmin) {
+function renderShell({ signedIn, isAdmin, signingOut, signOutError, signOut }) {
   return h('div', { class: 'app-container' }, [
     h('header', { class: 'navbar border-b border-gray-200 shadow' }, [
       h('div', { class: 'max-w-7xl mx-auto px-4 py-4' }, [
@@ -156,7 +183,11 @@ function renderShell(isAdmin) {
               window.dispatchEvent(new PopStateEvent('popstate'));
             },
           }, 'About'),
+          signedIn && h('button', {
+            type: 'button', class: 'text-blue-600', disabled: signingOut, onClick: signOut,
+          }, 'Sign out'),
         ]),
+        signOutError && h('p', { role: 'alert', class: 'text-red-700' }, signOutError),
       ]),
     ]),
     h('main', { class: 'main-content max-w-7xl mx-auto px-4 py-6' }, [

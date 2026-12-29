@@ -185,7 +185,7 @@ def test_login_reservation_migration_preserves_failures(tmp_path):
         ]
         assert db.execute("SELECT COUNT(*) FROM login_reservations").fetchone() == (0,)
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "009_login_reservations",
+            "010_worker_heartbeats",
         )
     finally:
         db.close()

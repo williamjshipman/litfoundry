@@ -2,12 +2,17 @@
 
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 import pytest
 
-from litfoundry.filesystem import check_network_filesystem
+from litfoundry.filesystem import (
+    _network_filesystem_type,
+    _parse_mount_output,
+    _parse_mountinfo,
+    check_network_filesystem,
+)
 
 
 class TestWindowsNetworkDetection:
@@ -125,7 +130,7 @@ class TestMacOSNetworkDetection:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mount_content = f"""server:/export on {root} (nfs, nodev, nosuid)
+            mount_content = f"""server:/export on {root.resolve()} (nfs, nodev, nosuid)
 /dev/disk1s1 on / (apfs, local, journaled)
 """
             with mock.patch("subprocess.run", return_value=mock.Mock(stdout=mount_content)):
@@ -138,7 +143,7 @@ class TestMacOSNetworkDetection:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            mount_content = f"""//user@server/share on {root} (smbfs, nodev, nosuid)
+            mount_content = f"""//user@server/share on {root.resolve()} (smbfs, nodev, nosuid)
 /dev/disk1s1 on / (apfs, local, journaled)
 """
             with mock.patch("subprocess.run", return_value=mock.Mock(stdout=mount_content)):
@@ -190,3 +195,66 @@ class TestNetworkDetectionIntegration:
 
             # Symlink to local path should pass
             check_network_filesystem(link)
+
+
+LINUX_MOUNTS = r"""
+21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+30 21 0:40 / /srv rw,relatime shared:2 - nfs4 files:/srv rw
+31 30 8:2 / /srv/local rw,relatime shared:3 - xfs /dev/sdb1 rw
+32 21 0:41 / /data rw,relatime shared:4 - cifs //files/data rw
+33 21 0:42 / /my\040files rw,relatime shared:5 - fuse.sshfs host:/ rw
+34 21 0:43 / /net rw,relatime - ext4 /dev/sdc1 rw
+35 34 0:44 / /net rw,relatime - nfs files:/net rw
+"""
+MACOS_MOUNTS = """/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+//user@files/Share on /Volumes/Share (smbfs, nodev, nosuid, mounted by user)
+/dev/disk4s1 on /Volumes/Share on disk (apfs, local)
+files:/home on /home (nfs)
+"""
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/srv/litfoundry", "nfs4"),
+        ("/srv", "nfs4"),
+        ("/srv/local/litfoundry", None),  # a local disk mounted inside a share
+        ("/srv2/litfoundry", None),  # only shares a prefix with /srv
+        ("/database", None),
+        ("/data/x", "cifs"),
+        ("/my files/x", "fuse.sshfs"),
+        ("/net/x", "nfs"),  # the later mount hides the earlier one
+        ("/home/me", None),
+    ],
+)
+def test_linux_mounts_are_matched_by_folder(path, expected):
+    """The deepest mount that contains the path decides."""
+    mounts = _parse_mountinfo(LINUX_MOUNTS)
+    assert _network_filesystem_type(PurePosixPath(path), mounts) == expected
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/Users/me", None),
+        ("/Volumes/Share/x", "smbfs"),
+        ("/Volumes/Share on disk/x", None),
+        ("/homework", None),
+        ("/home/me", "nfs"),
+    ],
+)
+def test_macos_mounts_are_matched_by_folder(path, expected):
+    """The same rule applies to the output of mount(8)."""
+    mounts = _parse_mount_output(MACOS_MOUNTS)
+    assert _network_filesystem_type(PurePosixPath(path), mounts) == expected
+
+
+def test_a_link_into_a_network_mount_is_rejected(tmp_path, monkeypatch):
+    """The check must follow links, because the data ends up at their target."""
+    root = tmp_path / "root"
+    target = Path("/srv/litfoundry")
+    monkeypatch.setattr("litfoundry.filesystem.sys.platform", "linux")
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: target)
+    monkeypatch.setattr("builtins.open", mock.mock_open(read_data=LINUX_MOUNTS))
+    with pytest.raises(ValueError, match="nfs4"):
+        check_network_filesystem(root)

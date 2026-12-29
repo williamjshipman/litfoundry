@@ -1,10 +1,19 @@
 """Integration tests for data root initialization."""
 
+import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
+import pytest
+from sqlalchemy.orm import Session
+
+from litfoundry.auth import create_user_with_password
+from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
 from litfoundry.initialization import initialize_data_root, reinitialize_data_root
+from litfoundry.schema_gates import check_catalogue_schema_on_startup
+from litfoundry.status import get_catalogue_schema_version
 
 
 class TestDataRootInitialization:
@@ -108,3 +117,84 @@ class TestDataRootInitialization:
                 assert "system_settings" in tables
             finally:
                 conn.close()
+
+
+class TestInterruptedInitialization:
+    """Running init again must repair whatever an interrupted run left."""
+
+    @pytest.fixture(autouse=True)
+    def _fast(self, monkeypatch):
+        monkeypatch.setattr("litfoundry.initialization.apply_permissions", lambda _root: None)
+
+    def test_an_empty_catalogue_file_is_completed(self, tmp_path):
+        """The database file appears before its first table."""
+        (tmp_path / "catalog.sqlite").touch()
+        initialize_data_root(tmp_path)
+        check_catalogue_schema_on_startup(tmp_path)
+
+    def test_a_partly_migrated_catalogue_is_completed(self, tmp_path):
+        """A stop between two migrations leaves an older schema."""
+        run_alembic_upgrade(tmp_path / "catalog.sqlite", "004_project_directory_schema")
+        initialize_data_root(tmp_path)
+        check_catalogue_schema_on_startup(tmp_path)
+
+    def test_a_failed_migration_leaves_nothing_half_applied(self, tmp_path, monkeypatch):
+        """Otherwise the next attempt fails on tables that already exist."""
+        import litfoundry.initialization as initialization
+
+        real = initialization.run_alembic_upgrade
+
+        def fail_late(path, revision="head", **kwargs):
+            real(path, revision, **kwargs)
+            if revision == "head":
+                raise RuntimeError("power cut")
+
+        monkeypatch.setattr(initialization, "run_alembic_upgrade", fail_late)
+        with pytest.raises(OSError, match="power cut"):
+            initialize_data_root(tmp_path)
+        assert get_catalogue_schema_version(tmp_path / "catalog.sqlite") == 1
+        assert not (tmp_path / ".initialized").exists()
+        monkeypatch.setattr(initialization, "run_alembic_upgrade", real)
+        initialize_data_root(tmp_path)
+        check_catalogue_schema_on_startup(tmp_path)
+
+    def test_without_a_token_it_is_not_finished(self, tmp_path, monkeypatch):
+        """Nobody could complete setup, and init would refuse to run again."""
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "litfoundry.auth.bootstrap.write_bootstrap_token_file",
+                mock.Mock(side_effect=OSError("disk full")),
+            )
+            with pytest.raises(OSError, match="bootstrap token"):
+                initialize_data_root(tmp_path)
+        assert not (tmp_path / ".initialized").exists()
+        initialize_data_root(tmp_path)
+        assert (tmp_path / "bootstrap-token.txt").exists()
+
+    def test_an_existing_admin_gets_no_new_token(self, tmp_path):
+        """A setup token would let someone else claim the installation."""
+        initialize_data_root(tmp_path)
+        engine = create_catalog_engine(tmp_path / "catalog.sqlite")
+        with Session(engine) as session:
+            session.add(create_user_with_password("u", "admin", "Admin-Pass-12345", role="admin"))
+            session.commit()
+        engine.dispose()
+        (tmp_path / "bootstrap-token.txt").unlink()
+        (tmp_path / ".initialized").unlink()
+        initialize_data_root(tmp_path)
+        assert not (tmp_path / "bootstrap-token.txt").exists()
+        assert (tmp_path / ".initialized").exists()
+
+    def test_a_catalogue_in_use_is_left_to_the_migrate_command(self, tmp_path):
+        """Only migrate takes a backup before changing real data."""
+        catalogue = tmp_path / "catalog.sqlite"
+        run_alembic_upgrade(catalogue, "008_catalogue_writer_scope")
+        with closing(sqlite3.connect(catalogue)) as conn, conn:
+            conn.execute(
+                "INSERT INTO users (id, account_type, username, must_change_password, active, "
+                "session_version, created_at, updated_at) "
+                "VALUES ('u', 'local', 'admin', 0, 1, 0, '2026-01-01', '2026-01-01')"
+            )
+        with pytest.raises(OSError, match="litfoundry migrate"):
+            initialize_data_root(tmp_path)
+        assert get_catalogue_schema_version(catalogue) == 8

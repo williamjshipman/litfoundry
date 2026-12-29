@@ -27,18 +27,20 @@ export default {
     const loading = ref(false);
     const actionFilter = ref('');
     const resourceTypeFilter = ref('');
+    const error = ref('');
 
     const loadEvents = async () => {
       loading.value = true;
       try {
         let url = '/api/v1/admin/audit-events?limit=100';
-        if (actionFilter.value) url += `&action=${actionFilter.value}`;
-        if (resourceTypeFilter.value) url += `&resource_type=${resourceTypeFilter.value}`;
+        if (actionFilter.value) url += `&action=${encodeURIComponent(actionFilter.value)}`;
+        if (resourceTypeFilter.value) url += `&resource_type=${encodeURIComponent(resourceTypeFilter.value)}`;
 
         const data = await apiClient.get(url);
         events.value = data.events || [];
+        error.value = '';
       } catch (err) {
-        console.error('Failed to load audit events', err);
+        error.value = err.message || 'Failed to load audit events';
       } finally {
         loading.value = false;
       }
@@ -66,6 +68,8 @@ export default {
             class: 'px-3 py-2 border rounded',
           }),
         ]),
+
+        error.value && h('p', { role: 'alert', class: 'mb-4 text-red-700' }, error.value),
 
         h('div', { class: 'overflow-x-auto' }, [
           h('table', { class: 'w-full border text-sm' }, [

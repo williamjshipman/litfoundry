@@ -7,8 +7,9 @@ This guide covers deploying LitFoundry in server mode behind an HTTPS reverse pr
 1. **Install LitFoundry:** Use the installer for your OS
 2. **Initialize data root:** `litfoundry init`
 3. **Install and configure Caddy:** Use the provided `Caddyfile.example`
-4. **Start the server:** `litfoundry serve --mode server`
-5. **Distribute CA trust:** See "CA Trust" section below
+4. **Set `LITFOUNDRY_ALLOWED_HOSTS` and `LITFOUNDRY_TRUSTED_PROXIES`:** Required, see "Running the Server"
+5. **Start LitFoundry:** `litfoundry supervise --mode server`
+6. **Distribute CA trust:** See "CA Trust" section below
 
 ## Architecture
 
@@ -74,11 +75,29 @@ Edit the Caddyfile:
 
 ### LitFoundry
 
-Start the LitFoundry server in server mode:
+Behind a proxy, two settings are **required**. Use your own hostname:
 
 ```bash
-litfoundry serve --mode server --data-root /path/to/data/root
+LITFOUNDRY_ALLOWED_HOSTS=localhost,127.0.0.1,litfoundry.example.internal
+LITFOUNDRY_TRUSTED_PROXIES=127.0.0.1
 ```
+
+- Without the hostname in `LITFOUNDRY_ALLOWED_HOSTS`, every request through Caddy fails with
+  400 `Invalid Host header`.
+- Without Caddy's address in `LITFOUNDRY_TRUSTED_PROXIES`, LitFoundry ignores the forwarded
+  headers. It then takes HTTPS requests for HTTP and refuses sign-in and every other change, and
+  all users share one address for sign-in throttling and in the audit log.
+
+Then start LitFoundry in server mode:
+
+```bash
+litfoundry supervise --mode server --data-root /path/to/data/root
+```
+
+This runs the web server together with the background workers, and restarts either if it stops.
+`litfoundry serve` runs the web server only: without a worker no jobs or housekeeping run, and
+`litfoundry status` and the readiness check report a failure. Use it only if you run
+`litfoundry worker` separately.
 
 The server listens on `127.0.0.1:5080` by default. This is intentional—only Caddy (on the same host) can connect.
 
@@ -86,8 +105,10 @@ The server listens on `127.0.0.1:5080` by default. This is intentional—only Ca
 - `LITFOUNDRY_DATA_ROOT` – Path to data directory
 - `LITFOUNDRY_RUN_MODE` – `server` or `workstation` (default: `server`)
 - `LITFOUNDRY_PORT` – Listener port (default: `5080`)
-- `LITFOUNDRY_ALLOWED_HOSTS` – Comma-separated allowed Host headers (default: `localhost,127.0.0.1`)
-- `LITFOUNDRY_TRUSTED_PROXIES` – Comma-separated trusted proxy IPs (informational)
+- `LITFOUNDRY_ALLOWED_HOSTS` – Comma-separated allowed Host headers (default: `localhost,127.0.0.1`; must include the public hostname)
+- `LITFOUNDRY_TRUSTED_PROXIES` – Comma-separated proxy IPs whose forwarded headers are trusted (default: none; must include Caddy's address)
+- `LITFOUNDRY_NUM_WORKERS` – Number of workers that `supervise` runs (default: `4`)
+- `LITFOUNDRY_TRASH_RETENTION_DAYS` – Days to keep deleted projects (default: keep them forever)
 - `LITFOUNDRY_CORS_ORIGINS` – Comma-separated allowed CORS origins (leave empty for same-origin default)
 
 ### Caddy
@@ -261,12 +282,13 @@ Use the built-in firewall or a third-party tool (e.g., Little Snitch).
 
 ### LitFoundry Logs
 
-View logs:
+Check the state of the installation:
 ```bash
 litfoundry status --data-root /path/to/data/root
 ```
 
-Logs are stored in the data root directory.
+Logs are stored in `logs/` in the data root. The server, the supervisor and each worker write
+their own `litfoundry*.log` file; the administrator's **Logs** page shows them together.
 
 ### Caddy Logs
 
@@ -288,8 +310,19 @@ Get-Content C:\ProgramData\Caddy\logs\litfoundry.log -Tail 20 -Wait
 
 1. **Check hostname:** Verify `litfoundry.example.internal` is correct
 2. **Check TLS:** Ensure the certificate is valid and CA is trusted
-3. **Check Caddy:** Verify Caddy is running: `caddy list`
+3. **Check Caddy:** Verify the configuration with `caddy validate --config <Caddyfile>` and that Caddy is running
 4. **Check LitFoundry:** Verify it's running on 127.0.0.1:5080
+
+### Requests Fail Although Both Programs Run
+
+1. **`Invalid Host header` (400):** Add the public hostname to `LITFOUNDRY_ALLOWED_HOSTS`
+2. **Sign-in is refused with 403:** Set `LITFOUNDRY_TRUSTED_PROXIES` to Caddy's address
+3. Restart LitFoundry after changing either setting
+
+### LitFoundry Reports an Interrupted Operation
+
+LitFoundry normally recovers from crashes by itself. If a command asks for it, stop every
+LitFoundry process and run `litfoundry recover --offline`.
 
 ### Certificate Trust Issues
 
@@ -299,8 +332,8 @@ Get-Content C:\ProgramData\Caddy\logs\litfoundry.log -Tail 20 -Wait
 
 ### Performance Issues
 
-1. **Increase Caddy timeout:** Edit `Caddyfile`, increase `timeout` value
-2. **Increase LitFoundry workers:** Set `LITFOUNDRY_WORKERS` environment variable
+1. **Increase Caddy timeout:** Edit `Caddyfile`, increase `response_header_timeout`
+2. **Increase LitFoundry workers:** Set the `LITFOUNDRY_NUM_WORKERS` environment variable
 3. **Check logs:** View Caddy and LitFoundry logs for errors
 
 ### Port Already in Use
@@ -326,7 +359,11 @@ Then access `https://litfoundry.example.internal:8443`.
 
 ## Backing Up
 
-Back up the data root directory regularly:
+Back up the data root directory regularly. **Stop LitFoundry first**, including its workers:
+copying the databases while they are in use can produce a damaged backup.
+
+The backup contains every project, the password hashes and the secret keys, so protect it like the
+data root itself.
 
 ```bash
 # Linux/macOS

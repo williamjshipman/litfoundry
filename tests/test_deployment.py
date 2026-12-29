@@ -40,6 +40,20 @@ class TestCaddyfileConfiguration:
                 f"Caddyfile missing comment about '{comment}'"
             )
 
+    def test_caddyfile_uses_only_options_that_caddy_knows(self):
+        """An unknown option stops Caddy from loading the file at all."""
+        caddyfile = Path(__file__).parent.parent / "packaging" / "caddy" / "Caddyfile.example"
+        lines = [
+            line.strip()
+            for line in caddyfile.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        start = lines.index("transport http {")
+        options = {line.split()[0] for line in lines[start + 1 : lines.index("}", start)]}
+        assert options == {"dial_timeout", "response_header_timeout"}
+        # Caddy redirects to HTTPS by itself, and has no "scheme" request matcher.
+        assert not [line for line in lines if line.startswith(("scheme ", "redir ", "@"))]
+
     def test_caddyfile_validates_with_caddy_if_available(self):
         """Test that Caddyfile.example validates with `caddy validate` if Caddy is available."""
         # This test is skipped if Caddy is not installed
@@ -70,6 +84,16 @@ class TestDeploymentDocumentation:
         """Test that deployment documentation exists."""
         docs_file = Path(__file__).parent.parent / "docs" / "deployment.md"
         assert docs_file.exists(), f"deployment.md not found at {docs_file}"
+
+    def test_deployment_docs_require_the_proxy_settings(self):
+        """Without these settings no request passes the proxy, and nothing runs jobs."""
+        docs_file = Path(__file__).parent.parent / "docs" / "deployment.md"
+        content = docs_file.read_text(encoding="utf-8")
+        running = content[content.index("## Running the Server") : content.index("### Caddy\n")]
+        assert "LITFOUNDRY_ALLOWED_HOSTS=localhost,127.0.0.1,litfoundry.example.internal" in running
+        assert "LITFOUNDRY_TRUSTED_PROXIES=127.0.0.1" in running
+        assert "litfoundry supervise --mode server" in running
+        assert "informational" not in content
 
     def test_deployment_docs_have_content(self):
         """Test that deployment documentation has sufficient content."""

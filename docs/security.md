@@ -187,7 +187,7 @@ using cached credentials or previously-generated download links.
 ## Data Protection
 
 - **Passwords**: Hashed with Argon2id (salted, resistant to GPU attacks)
-- **Sessions**: Signed with `HS512`, sent as HTTP-only cookies, double-submit CSRF protection
+- **Sessions**: Signed with `HS256`, sent as HTTP-only cookies, double-submit CSRF protection
 - **Secrets**: Encrypted at rest with AES-256-GCM (AD credentials, API keys)
 - **Transport**: TLS 1.2+ required (enforced by Caddy reverse proxy)
 

@@ -1,7 +1,9 @@
 """Configuration loader for LitFoundry."""
 
 import os
+import re
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import ClassVar
 
@@ -16,6 +18,7 @@ class Config:
     LITFOUNDRY_ALLOWED_HOSTS: str = "localhost,127.0.0.1"
     LITFOUNDRY_CORS_ORIGINS: str = ""
     LITFOUNDRY_CATALOG_PATH: str | None = None
+    LITFOUNDRY_TRASH_RETENTION_DAYS: str | None = None  # unset keeps trash forever
 
     # Process names
     LITFOUNDRY_SERVER_PROCESS_NAME: ClassVar[str] = "litfoundry-server"
@@ -41,6 +44,21 @@ class Config:
                         setattr(config, key, env_value)
 
         return config
+
+    @classmethod
+    def trash_retention(cls) -> timedelta | None:
+        """Return how long trashed projects are kept, or None to keep them.
+
+        Raises:
+            ValueError: If the setting is not a positive whole number of days
+
+        """
+        value = cls.load_from_env().LITFOUNDRY_TRASH_RETENTION_DAYS
+        if value is None or not value.strip():
+            return None
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", value.strip()):
+            raise ValueError("LITFOUNDRY_TRASH_RETENTION_DAYS must be a whole number of days")
+        return timedelta(days=int(value))
 
     @staticmethod
     def get_default_data_root() -> Path:

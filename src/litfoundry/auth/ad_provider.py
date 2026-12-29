@@ -1,6 +1,8 @@
 r"""Active Directory authentication provider."""
 
 import json
+import logging
+import re
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -18,6 +20,27 @@ from litfoundry.secrets import decrypt_secret
 
 if TYPE_CHECKING:
     from litfoundry.catalog import DirectoryConfig, User
+
+
+logger = logging.getLogger(__name__)
+
+
+def binary_sid_filter(sid: str) -> str:
+    """Return an exact LDAP filter for a SID given as text.
+
+    Raises:
+        ValueError: If the text is not a valid SID
+
+    """
+    if not re.fullmatch(r"S-1-[0-9]{1,15}(-[0-9]{1,10}){1,15}", sid):
+        raise ValueError("Invalid SID format")
+    authority, *parts = (int(part) for part in sid.split("-")[2:])
+    try:
+        value = bytes([1, len(parts)]) + authority.to_bytes(6, "big")
+        value += b"".join(part.to_bytes(4, "little") for part in parts)
+    except OverflowError as exc:
+        raise ValueError("Invalid SID format") from exc
+    return "(objectSid=" + "".join(f"\\{byte:02x}" for byte in value) + ")"
 
 
 class ActiveDirectoryProvider:
@@ -180,6 +203,8 @@ class ActiveDirectoryProvider:
         except DirectoryConnectionError:
             raise
         except Exception:
+            # The caller sees a failed sign-in, so a defect here would be invisible.
+            logger.exception("Active Directory sign-in failed unexpectedly")
             self._pad_timing(start_time)
             return None
 

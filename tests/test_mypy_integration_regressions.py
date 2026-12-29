@@ -3,7 +3,7 @@
 import ssl
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from flask import request
@@ -15,11 +15,9 @@ from litfoundry.api.serialization import LitFoundryJSONEncoder
 from litfoundry.app import create_app
 from litfoundry.directory.client import (
     DirectoryClient,
-    DirectoryConnectionError,
     DirectoryEntryNotFoundError,
     DirectorySearchError,
 )
-from litfoundry.directory.revalidation import run_ad_revalidation
 from litfoundry.project_migrations import get_latest_project_schema_version
 from litfoundry.schema_gates import (
     ProjectUnavailableError,
@@ -106,70 +104,6 @@ def test_directory_distinguishes_empty_search_and_failure(ldap_status, expected)
             client.connect_and_search("fake DN", "fake password", "(objectClass=*)")
         assert type(captured.value) is expected
         conn.unbind.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "entry,error,revoked,errors",
-    [
-        ({"attributes": {"objectSid": "S-1-5-21-7", "userAccountControl": 0}}, None, 0, 0),
-        ({"attributes": {"objectSid": "S-1-5-21-8", "userAccountControl": 0}}, None, 1, 0),
-        ({"attributes": {"objectSid": "S-1-5-21-7", "userAccountControl": 2}}, None, 1, 0),
-        (
-            {"attributes": {"objectSid": "S-1-5-21-7", "msDS-User-Account-Control-Computed": 16}},
-            None,
-            1,
-            0,
-        ),
-        (None, DirectoryEntryNotFoundError("No entries"), 1, 0),
-        (None, DirectoryConnectionError("Simulated network outage"), 0, 1),
-        ({"attributes": {}}, None, 0, 1),
-    ],
-)
-def test_ad_revalidation_preserves_security_on_search_results(entry, error, revoked, errors):
-    """Revoke only on verified conditions and do not mark an outage as a successful check."""
-    config = SimpleNamespace(
-        enabled=True,
-        service_account_username="fake DN",
-        service_account_password_encrypted="fake ciphertext",
-        domain_controllers_json='["example.invalid"]',
-        base_dn="dc=example",
-        tls_mode="ldaps",
-        ca_bundle_pem_encrypted="fake CA ciphertext",
-        connection_timeout_seconds=30,
-        read_timeout_seconds=30,
-        last_directory_success_at=None,
-    )
-    user = SimpleNamespace(id="u", session_version=5)
-    binding = SimpleNamespace(
-        samaccountname_normalized="person", upn_normalized=None, sid="S-1-5-21-7"
-    )
-    session = MagicMock()
-    session.query.return_value.filter_by.return_value.first.return_value = config
-    session.query.return_value.join.return_value.filter.return_value.all.return_value = [
-        (user, binding)
-    ]
-    with (
-        patch("litfoundry.directory.revalidation.DirectoryClient") as client,
-        patch(
-            "litfoundry.directory.revalidation.decrypt_secret",
-            side_effect=["test password", "test CA certificate"],
-        ),
-    ):
-        search = client.return_value.connect_and_search
-        search.return_value = entry
-        search.side_effect = error
-        result = run_ad_revalidation(session)
-        assert result["total_users"] == 1
-        assert result["revoked_count"] == revoked
-        assert len(result["errors"]) == errors
-        assert user.session_version == 5 + revoked
-        assert (config.last_directory_success_at is None) == bool(errors)
-        assert client.call_args.kwargs["ca_bundle_pem"] == "test CA certificate"
-        search.assert_called_once_with(
-            service_account_dn="fake DN",
-            service_account_password="test password",
-            search_filter="(sAMAccountName=person)",
-        )
 
 
 @pytest.mark.parametrize("proxy_list,clear", [("", True), ("127.0.0.1,10.0.0.1", False)])

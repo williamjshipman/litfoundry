@@ -42,6 +42,9 @@ ALLOWED_ATTRIBUTES = [
     "objectGUID",
 ]
 
+# Without a downloaded schema, ldap3 returns these as text.
+INTEGER_ATTRIBUTES = ("userAccountControl", "msDS-User-Account-Control-Computed")
+
 
 class DirectoryConnectionError(Exception):
     """Base exception for directory connection failures."""
@@ -57,6 +60,10 @@ class DirectorySearchError(DirectoryConnectionError):
 
 class DirectoryEntryNotFoundError(DirectorySearchError):
     """Raised when a successful search returns no matching entries."""
+
+
+class DirectoryAmbiguousError(DirectorySearchError):
+    """Raised when a search that must identify one entry matches several."""
 
 
 class DirectoryBindError(DirectoryConnectionError):
@@ -236,7 +243,7 @@ class DirectoryClient:
                 raise DirectoryEntryNotFoundError("No entries found matching search filter")
 
             if len(entries) > 1:
-                raise DirectorySearchError(
+                raise DirectoryAmbiguousError(
                     f"Multiple entries found (expected 1, got {len(entries)})"
                 )
 
@@ -254,6 +261,11 @@ class DirectoryClient:
                     result["attributes"][attr] = (
                         entry[attr].value if hasattr(entry[attr], "value") else entry[attr]
                     )
+            for attr in INTEGER_ATTRIBUTES:
+                if attr in result["attributes"]:
+                    value = result["attributes"].pop(attr)
+                    if value not in (None, "", []):
+                        result["attributes"][attr] = int(value)
 
             return result
 
@@ -270,11 +282,17 @@ class DirectoryClient:
         except Exception as e:
             raise DirectoryConnectionError(f"Unexpected error: {e}")
         finally:
-            if conn is not None:
-                try:
-                    conn.unbind()
-                except LDAPException:
-                    logger.warning("Failed to release LDAP connection")
+            self._release(conn)
+
+    @staticmethod
+    def _release(conn: Optional[Connection]) -> None:
+        """Close a connection whether or not it was ever bound."""
+        if conn is None:
+            return
+        try:
+            conn.unbind()
+        except Exception:
+            logger.warning("Failed to release LDAP connection")
 
     def bind_as_user(self, user_dn: str, password: str) -> bool:
         """Bind as a user to verify credentials.
@@ -294,6 +312,7 @@ class DirectoryClient:
         if not password:
             raise DirectoryBindError("Empty password not allowed")
 
+        conn: Optional[Connection] = None
         try:
             # Create a new connection for user bind
             conn = Connection(
@@ -313,8 +332,6 @@ class DirectoryClient:
 
             # Attempt bind
             result = conn.bind()
-            conn.unbind()
-
             if not result:
                 raise DirectoryBindError("User bind failed")
 
@@ -328,6 +345,8 @@ class DirectoryClient:
             raise
         except Exception as e:
             raise DirectoryConnectionError(f"Unexpected error during user bind: {e}")
+        finally:
+            self._release(conn)
 
     @staticmethod
     def escape_filter_value(value: str) -> str:

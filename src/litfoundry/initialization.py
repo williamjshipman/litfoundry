@@ -1,12 +1,20 @@
 """Data root initialization."""
 
-import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
+from sqlalchemy import inspect, text
+from sqlalchemy.orm import Session
+
+from litfoundry.auth import bootstrap
+from litfoundry.catalog import BootstrapToken, User, create_catalog_engine, run_alembic_upgrade
 from litfoundry.config import Config
 from litfoundry.filesystem import apply_permissions
 from litfoundry.secrets import SecretManager
+from litfoundry.status import (
+    get_catalogue_schema_version,
+    get_expected_catalogue_schema_version,
+)
 
 
 def initialize_data_root(root: Path, recreate: bool = False) -> None:
@@ -47,65 +55,80 @@ def initialize_data_root(root: Path, recreate: bool = False) -> None:
     secret_manager = SecretManager(root / "secret_material")
     secret_manager.ensure_keys_exist()
 
-    # Create catalogue database at latest revision
     catalog_path = root / "catalog.sqlite"
-    if not catalog_path.exists():
-        # Run Alembic upgrade to baseline
-        try:
-            run_alembic_upgrade(catalog_path, target_revision="head")
-        except Exception as e:
-            raise OSError(f"Failed to initialize catalogue: {e}") from e
+    _complete_catalogue(catalog_path)
+    _issue_bootstrap_token(root, catalog_path)
 
-    # Generate initial bootstrap token and write to file
+    # Mark initialization complete only now: init does nothing once this exists
+    initialized_marker.touch()
+
+
+def _complete_catalogue(catalog_path: Path) -> None:
+    """Create the catalogue, or finish one that an interrupted run left behind."""
+    expected = get_expected_catalogue_schema_version()
+    current = get_catalogue_schema_version(catalog_path) if catalog_path.exists() else 0
+    if current == expected:
+        return
+    if current and _has_users(catalog_path):
+        raise OSError(
+            f"The catalogue is in use at schema v{current}, but v{expected} is needed. "
+            "Run litfoundry migrate, which makes a backup first."
+        )
+    try:
+        run_alembic_upgrade(catalog_path, "001_baseline")
+        engine = create_catalog_engine(catalog_path)
+        try:
+            # One transaction: a crash must not leave half of a migration applied.
+            with engine.begin() as connection:
+                connection.execute(text("BEGIN IMMEDIATE"))
+                run_alembic_upgrade(catalog_path, "head", connection=connection)
+        finally:
+            engine.dispose()
+    except Exception as e:
+        raise OSError(f"Failed to initialize catalogue: {e}") from e
+
+
+def _has_users(catalog_path: Path) -> bool:
     engine = create_catalog_engine(catalog_path)
     try:
-        from datetime import datetime, timezone
-
-        from sqlalchemy.orm import sessionmaker
-
-        from litfoundry.auth.bootstrap import (
-            generate_bootstrap_token,
-            get_bootstrap_token_expiry_time,
-            hash_bootstrap_token,
-            write_bootstrap_token_file,
-        )
-        from litfoundry.catalog import BootstrapToken
-
-        # Generate token
-        token = generate_bootstrap_token()
-        token_hash = hash_bootstrap_token(token)
-        now = datetime.now(timezone.utc)
-        expires_at = get_bootstrap_token_expiry_time(now)
-
-        # Store in database
-        session_factory = sessionmaker(bind=engine)
-        with session_factory.begin() as session:
-            boot_token = BootstrapToken(
-                token_hash=token_hash,
-                expires_at=expires_at,
-                consumed_at=None,
+        with engine.connect() as connection:
+            return "users" in inspect(connection).get_table_names() and bool(
+                connection.execute(text("SELECT EXISTS(SELECT 1 FROM users)")).scalar()
             )
-            session.add(boot_token)
-
-        # Write to file
-        write_bootstrap_token_file(root, token)
-
-        # Print token to console during init
-        print(f"\n{'=' * 60}")
-        print("Bootstrap Token (valid for 30 minutes):")
-        print(f"{token}")
-        print(f"{'=' * 60}\n")
-        print(f"Token saved to: {root / 'bootstrap-token.txt'}")
-        print("Use this token to complete setup at: /setup")
-
-    except Exception as e:
-        # Don't fail initialization if token generation fails
-        print(f"Warning: Could not generate bootstrap token: {e}", file=sys.stderr)
     finally:
         engine.dispose()
 
-    # Mark initialization complete (touch a marker file)
-    (root / ".initialized").touch()
+
+def _issue_bootstrap_token(root: Path, catalog_path: Path) -> None:
+    """Create the first-run setup token, unless setup was already completed."""
+    engine = create_catalog_engine(catalog_path)
+    try:
+        with Session(engine) as session:
+            if session.query(User).filter_by(role="admin").first() is not None:
+                return
+            token = bootstrap.generate_bootstrap_token()
+            session.add(
+                BootstrapToken(
+                    token_hash=bootstrap.hash_bootstrap_token(token),
+                    expires_at=bootstrap.get_bootstrap_token_expiry_time(
+                        datetime.now(timezone.utc)
+                    ),
+                    consumed_at=None,
+                )
+            )
+            bootstrap.write_bootstrap_token_file(root, token)
+            session.commit()
+    except Exception as e:
+        raise OSError(f"Could not create the bootstrap token: {e}") from e
+    finally:
+        engine.dispose()
+
+    print(f"\n{'=' * 60}")
+    print("Bootstrap Token (valid for 30 minutes):")
+    print(f"{token}")
+    print(f"{'=' * 60}\n")
+    print(f"Token saved to: {root / 'bootstrap-token.txt'}")
+    print("Use this token to complete setup at: /setup")
 
 
 def reinitialize_data_root(root: Path) -> None:

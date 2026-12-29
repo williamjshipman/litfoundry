@@ -3,10 +3,13 @@
 import json
 import logging
 import re
+from itertools import count
 from logging import Formatter, LogRecord
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+from litfoundry.process_lock import ProcessLock
 
 
 class RedactionFilter(logging.Filter):
@@ -40,6 +43,13 @@ class RedactionFilter(logging.Filter):
         (r'(?i)password\s+is\s+"([^"]*)"', r'password is "***"'),
     ]
 
+    @classmethod
+    def redact(cls, value: str) -> str:
+        """Replace secrets in a piece of text."""
+        for pattern, replacement in cls.REDACTION_PATTERNS:
+            value = re.sub(pattern, replacement, value, flags=re.IGNORECASE)
+        return value
+
     def filter(self, record: LogRecord) -> bool:
         """Redact sensitive information from the log record.
 
@@ -48,19 +58,18 @@ class RedactionFilter(logging.Filter):
         - Exception text and tracebacks
         """
         # Redact message
-        msg = record.getMessage()
-        for pattern, replacement in self.REDACTION_PATTERNS:
-            msg = re.sub(pattern, replacement, msg, flags=re.IGNORECASE)
-        record.msg = msg
+        record.msg = self.redact(record.getMessage())
         record.args = ()
 
         # Redact exception text if present
         # exc_text is the formatted exception string (including traceback)
         if record.exc_text:
-            for pattern, replacement in self.REDACTION_PATTERNS:
-                record.exc_text = re.sub(pattern, replacement, record.exc_text, flags=re.IGNORECASE)
+            record.exc_text = self.redact(record.exc_text)
 
         return True
+
+
+redact = RedactionFilter.redact
 
 
 class JSONFormatter(Formatter):
@@ -114,13 +123,45 @@ class JSONFormatter(Formatter):
 
         # Add exception info if present
         if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
+            # Formatted only here, after filters ran, so redact it here too.
+            log_obj["exception"] = redact(self.formatException(record.exc_info))
+        if record.stack_info:
+            log_obj["stack"] = redact(self.formatStack(record.stack_info))
 
         return json.dumps(log_obj)
 
 
 class LitFoundryFileHandler(RotatingFileHandler):
     """File handler owned by LitFoundry, not the embedding process."""
+
+
+class WorkerLog:
+    """A worker log file name reserved for one process."""
+
+    def __init__(self, file_name: str, lock: ProcessLock):
+        """Keep the lock that reserves the name."""
+        self.file_name = file_name
+        self._lock = lock
+
+    def release(self) -> None:
+        """Let another worker use this name."""
+        self._lock.release()
+
+
+def claim_worker_log(data_root: Path) -> WorkerLog:
+    """Reserve the first unused worker log name.
+
+    Names are numbered and reused rather than unique, so the total size of the
+    logs stays bounded.
+    """
+    logs_dir = data_root / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    for number in count(1):
+        name = f"litfoundry-worker-{number}"
+        lock = ProcessLock(logs_dir / f".{name}.lock")
+        if lock.acquire():
+            return WorkerLog(f"{name}.log", lock)
+    raise AssertionError("unreachable")
 
 
 def shutdown_logging() -> None:
@@ -138,6 +179,7 @@ def setup_logging(
     level: int = logging.INFO,
     max_bytes: int = 10 * 1024 * 1024,  # 10 MB
     backup_count: int = 10,  # 10 files
+    file_name: str = "litfoundry.log",
 ) -> None:
     """Set up structured JSON logging for LitFoundry.
 
@@ -147,6 +189,8 @@ def setup_logging(
         level: Logging level (default: INFO)
         max_bytes: Maximum size of a log file before rotation
         backup_count: Number of backup files to keep
+        file_name: Log file inside logs/. Each process needs its own, because
+            processes cannot share a rotating file.
 
     """
     logs_dir = data_root / "logs"
@@ -160,11 +204,12 @@ def setup_logging(
     shutdown_logging()
 
     # Create rotating file handler
-    log_file = logs_dir / "litfoundry.log"
+    log_file = logs_dir / file_name
     file_handler = LitFoundryFileHandler(
         log_file,
         maxBytes=max_bytes,
         backupCount=backup_count,
+        encoding="utf-8",
     )
     file_handler.setLevel(level)
 

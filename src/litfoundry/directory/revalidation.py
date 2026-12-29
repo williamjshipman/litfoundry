@@ -1,26 +1,40 @@
-"""Active Directory user revalidation logic.
+"""Active Directory user revalidation.
 
-Periodic revalidation checks each AD user's account state and revokes sessions
-if the account is disabled, locked, deleted, or has changed SID.
-
-This module encapsulates the revalidation logic and will be integrated with
-the background job framework (m2-background-jobs) once it is available.
+Rechecks every active AD-bound user and revokes the sessions of accounts that are
+disabled, locked, deleted or re-created with another SID. Workers run it on the
+configured interval through ``litfoundry.jobs.housekeeping``.
 """
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+from uuid import uuid4
 
-from sqlalchemy import and_
+from sqlalchemy import text, update
 from sqlalchemy.orm import Session
 
-from litfoundry.auth.ad_provider import ActiveDirectoryProvider
-from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, User
-from litfoundry.directory import DirectoryClient
-from litfoundry.directory.client import DirectoryEntryNotFoundError, escape_filter_chars
+from litfoundry.auth.ad_provider import ActiveDirectoryProvider, binary_sid_filter
+from litfoundry.catalog import (
+    AuditEvent,
+    DirectoryConfig,
+    DirectoryIdentityBinding,
+    RefreshToken,
+    User,
+)
+from litfoundry.directory import (
+    DirectoryBindError,
+    DirectoryClient,
+    DirectoryConnectionError,
+    DirectorySearchError,
+)
+from litfoundry.directory.client import DirectoryEntryNotFoundError
 from litfoundry.secrets import decrypt_secret
+
+if TYPE_CHECKING:
+    from litfoundry.jobs.write import WriteCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -34,175 +48,157 @@ class RevalidationResult(TypedDict):
 
 
 def run_ad_revalidation(
-    db_session: Session, *, data_root: Path | str | None = None
+    coordinator: "WriteCoordinator",
+    *,
+    data_root: Path | str | None = None,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> RevalidationResult:
-    """Run periodic revalidation of all active AD-bound users.
+    """Recheck all active AD-bound users and revoke sessions that should end.
 
-    Checks each user's account state in the directory:
-    - If disabled, locked, deleted, or SID changed: revoke sessions via session_version
-    - Update last_directory_success_at on successful domain contact
+    The directory is queried without holding any database transaction. Results are
+    then applied together, and only if the configuration is still the one checked.
 
     Args:
-        db_session: Catalogue session
+        coordinator: Write coordinator of the catalogue
         data_root: Explicit configured data root for non-Flask worker processes
+        should_stop: Checked between users so that a worker can shut down
 
     Returns:
-        dict with keys:
-            - total_users: number of AD users checked
-            - revoked_count: number of users who had sessions revoked
-            - errors: list of error messages
+        The number of users checked, how many had sessions revoked, and errors
 
     """
-    result: RevalidationResult = {
-        "total_users": 0,
-        "revoked_count": 0,
-        "errors": [],
-    }
-
-    try:
-        # Get AD configuration
-        ad_config = db_session.query(DirectoryConfig).filter_by(id=1).first()
-        if not ad_config or not ad_config.enabled:
-            logger.info("AD revalidation: AD not configured or disabled")
+    result: RevalidationResult = {"total_users": 0, "revoked_count": 0, "errors": []}
+    with Session(coordinator.catalog_engine) as session:
+        config = session.get(DirectoryConfig, 1)
+        if config is None or not config.enabled:
             return result
-
-        if (
-            not ad_config.service_account_username
-            or not ad_config.service_account_password_encrypted
-        ):
-            raise ValueError("AD service account credentials are not configured")
-        service_account_dn = ad_config.service_account_username
-        password = decrypt_secret(ad_config.service_account_password_encrypted, data_root=data_root)
-        ca_bundle_pem = (
-            decrypt_secret(ad_config.ca_bundle_pem_encrypted, data_root=data_root)
-            if ad_config.ca_bundle_pem_encrypted
-            else None
-        )
+        if not config.service_account_username or not config.service_account_password_encrypted:
+            result["errors"].append("AD service account credentials are not configured")
+            logger.error("AD revalidation: service account credentials are not configured")
+            return result
+        checked_config = (config.directory_revision, config.created_at)
+        service_account_dn = config.service_account_username
+        password = decrypt_secret(config.service_account_password_encrypted, data_root=data_root)
         client = DirectoryClient(
-            domain_controllers=json.loads(ad_config.domain_controllers_json),
-            base_dn=ad_config.base_dn,
-            tls_mode=ad_config.tls_mode,
-            ca_bundle_pem=ca_bundle_pem,
-            connection_timeout=ad_config.connection_timeout_seconds,
-            read_timeout=ad_config.read_timeout_seconds,
+            domain_controllers=json.loads(config.domain_controllers_json),
+            base_dn=config.base_dn,
+            tls_mode=config.tls_mode,
+            ca_bundle_pem=(
+                decrypt_secret(config.ca_bundle_pem_encrypted, data_root=data_root)
+                if config.ca_bundle_pem_encrypted
+                else None
+            ),
+            connection_timeout=config.connection_timeout_seconds,
+            read_timeout=config.read_timeout_seconds,
         )
+        accounts = [
+            (user_id, sid)
+            for user_id, sid in session.query(User.id, DirectoryIdentityBinding.sid)
+            .join(DirectoryIdentityBinding, User.id == DirectoryIdentityBinding.user_id)
+            .filter(User.account_type == "active_directory", User.active.is_(True))
+        ]
 
+    result["total_users"] = len(accounts)
+    unusable: dict[str, tuple[str, str]] = {}
+    last_answer: datetime | None = None
+    for user_id, sid in accounts:
+        if should_stop():
+            break
         try:
-            # Get all active AD users with bindings
-            ad_users = (
-                db_session.query(User, DirectoryIdentityBinding)
-                .join(DirectoryIdentityBinding, User.id == DirectoryIdentityBinding.user_id)
-                .filter(
-                    and_(
-                        User.account_type == "active_directory",
-                        User.active.is_(True),
-                    )
-                )
-                .all()
-            )
+            search_filter = binary_sid_filter(sid)
+        except ValueError:
+            result["errors"].append(f"User {user_id} is bound to an invalid SID")
+            logger.warning(f"AD revalidation: user {user_id} is bound to an invalid SID")
+            continue
+        try:
+            reason = _unusable_reason(client, service_account_dn, password, sid, search_filter)
+            last_answer = datetime.now(timezone.utc)
+            if reason:
+                unusable[user_id] = (sid, reason)
+        except DirectorySearchError as exc:
+            # The directory answered, but not usefully for this one account.
+            last_answer = datetime.now(timezone.utc)
+            result["errors"].append(f"Could not check user {user_id}")
+            logger.warning(f"AD revalidation could not check user {user_id}: {exc}")
+        except (DirectoryBindError, DirectoryConnectionError) as exc:
+            # Every other user would fail the same way, each after a full timeout.
+            result["errors"].append("The directory could not be reached")
+            logger.error(f"AD revalidation stopped, directory unavailable: {exc}")
+            break
 
-            result["total_users"] = len(ad_users)
+    if last_answer is not None:
+        with coordinator.write_unit(), Session(coordinator.catalog_engine) as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            config = session.get(DirectoryConfig, 1)
+            if (
+                config is None
+                or not config.enabled
+                or (config.directory_revision, config.created_at) != checked_config
+            ):
+                logger.info("AD revalidation discarded: the configuration changed meanwhile")
+                return result
+            config.last_directory_success_at = last_answer
+            for user_id, (sid, reason) in unusable.items():
+                if _revoke_sessions(session, user_id, sid, reason):
+                    result["revoked_count"] += 1
+            session.commit()
 
-            for user, binding in ad_users:
-                try:
-                    # Search for the user in AD
-                    if binding.samaccountname_normalized:
-                        escaped = escape_filter_chars(binding.samaccountname_normalized)
-                        search_filter = f"(sAMAccountName={escaped})"
-                    elif binding.upn_normalized:
-                        escaped = escape_filter_chars(binding.upn_normalized)
-                        search_filter = f"(userPrincipalName={escaped})"
-                    else:
-                        raise ValueError("AD binding is missing a searchable identifier")
-
-                    try:
-                        entry = client.connect_and_search(
-                            service_account_dn=service_account_dn,
-                            service_account_password=password,
-                            search_filter=search_filter,
-                        )
-                    except DirectoryEntryNotFoundError:
-                        # User deleted in AD - revoke sessions
-                        logger.warning(
-                            f"AD user revocation: {user.id} deleted in directory",
-                            extra={"user_id": user.id, "reason": "deleted"},
-                        )
-                        user.session_version += 1
-                        db_session.add(user)
-                        result["revoked_count"] += 1
-                        continue
-
-                    # Get the user object
-                    user_entry = entry["attributes"]
-
-                    # Check SID - if changed, revoke
-                    new_sid = ActiveDirectoryProvider()._extract_sid(user_entry.get("objectSid"))
-                    if new_sid is None:
-                        raise ValueError("AD result is missing a valid SID")
-                    if new_sid != binding.sid:
-                        logger.warning(
-                            f"AD user revocation: {user.id} SID changed",
-                            extra={"user_id": user.id, "reason": "sid_changed"},
-                        )
-                        user.session_version += 1
-                        db_session.add(user)
-                        result["revoked_count"] += 1
-                        continue
-
-                    # Check account state flags
-                    user_account_control = user_entry.get("userAccountControl")
-                    computed_uac = user_entry.get("msDS-User-Account-Control-Computed")
-
-                    # Check if disabled (bit 1 in userAccountControl)
-                    if user_account_control and (user_account_control & 0x0002):
-                        logger.warning(
-                            f"AD user revocation: {user.id} disabled in directory",
-                            extra={"user_id": user.id, "reason": "disabled"},
-                        )
-                        user.session_version += 1
-                        db_session.add(user)
-                        result["revoked_count"] += 1
-                        continue
-
-                    # Check if locked (bit 4 in msDS-User-Account-Control-Computed)
-                    if computed_uac and (computed_uac & 0x0010):
-                        logger.warning(
-                            f"AD user revocation: {user.id} locked in directory",
-                            extra={"user_id": user.id, "reason": "locked"},
-                        )
-                        user.session_version += 1
-                        db_session.add(user)
-                        result["revoked_count"] += 1
-                        continue
-
-                except Exception as e:
-                    result["errors"].append(f"Error checking user {user.id}: {str(e)}")
-                    logger.exception(f"Error revalidating user {user.id}")
-                    continue
-
-            # Update last_directory_success_at
-            if not result["errors"] and ad_users:
-                ad_config.last_directory_success_at = datetime.now(timezone.utc)
-                db_session.add(ad_config)
-            db_session.commit()
-
-            logger.info(
-                f"AD revalidation completed: {result['total_users']} users, "
-                f"{result['revoked_count']} revoked",
-                extra={
-                    "total_users": result["total_users"],
-                    "revoked_count": result["revoked_count"],
-                },
-            )
-
-        finally:
-            try:
-                client.disconnect()
-            except Exception as e:
-                logger.warning(f"Error disconnecting from directory: {e}")
-
-    except Exception as e:
-        result["errors"].append(f"Revalidation failed: {str(e)}")
-        logger.exception("AD revalidation failed")
-
+    logger.info(
+        f"AD revalidation completed: {result['total_users']} users, "
+        f"{result['revoked_count']} revoked, {len(result['errors'])} errors"
+    )
     return result
+
+
+def _unusable_reason(
+    client: DirectoryClient, service_account_dn: str, password: str, sid: str, search_filter: str
+) -> str | None:
+    """Return why an account may no longer hold a session, or None if it may."""
+    try:
+        # Look up by SID: names change, and a new account can reuse an old name.
+        entry = client.connect_and_search(
+            service_account_dn=service_account_dn,
+            service_account_password=password,
+            search_filter=search_filter,
+        )
+    except DirectoryEntryNotFoundError:
+        return "deleted"
+    attributes = entry["attributes"]
+    found_sid = ActiveDirectoryProvider()._extract_sid(attributes.get("objectSid"))
+    if found_sid is None:
+        raise DirectorySearchError("the result has no valid SID")
+    if found_sid != sid:
+        return "sid_changed"
+    if attributes.get("userAccountControl", 0) & 0x0002:
+        return "disabled"
+    if attributes.get("msDS-User-Account-Control-Computed", 0) & 0x0010:
+        return "locked"
+    return None
+
+
+def _revoke_sessions(session: Session, user_id: str, sid: str, reason: str) -> bool:
+    """End a user's live sessions, unless the account was rebound meanwhile."""
+    bound = session.query(DirectoryIdentityBinding).filter_by(user_id=user_id, sid=sid).first()
+    if bound is None:
+        return False
+    now = datetime.now(timezone.utc)
+    live = session.query(RefreshToken).filter_by(user_id=user_id, revoked_at=None)
+    # Without a live token there is no session, so later runs have nothing to repeat.
+    if not live.update({"revoked_at": now}, synchronize_session=False):
+        return False
+    session.execute(
+        update(User).where(User.id == user_id).values(session_version=User.session_version + 1)
+    )
+    session.add(
+        AuditEvent(
+            id=str(uuid4()),
+            action="directory_sessions_revoked",
+            resource_type="user",
+            resource_id=user_id,
+            details=json.dumps({"reason": reason, "sid": sid}),
+            status="success",
+            created_at=now,
+        )
+    )
+    logger.warning(f"AD user {user_id} is {reason} in the directory; sessions revoked")
+    return True

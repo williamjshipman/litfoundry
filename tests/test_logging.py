@@ -463,3 +463,20 @@ class TestStructuredLogger:
         logger.info("Test message")
         logger.warning("Warning message")
         logger.error("Error message")
+
+
+def test_secrets_in_exceptions_are_redacted(tmp_path):
+    """Exception text and tracebacks reach the log only after redaction."""
+    from litfoundry.logging import setup_logging, shutdown_logging
+
+    setup_logging(tmp_path)
+    try:
+        try:
+            raise ValueError("bind failed: password=HUNTER2SECRET")
+        except ValueError:
+            logging.getLogger("probe").exception("Directory error")
+    finally:
+        shutdown_logging()
+    content = (tmp_path / "logs" / "litfoundry.log").read_text(encoding="utf-8")
+    assert "HUNTER2SECRET" not in content
+    assert "password=***" in content and "Traceback" in content

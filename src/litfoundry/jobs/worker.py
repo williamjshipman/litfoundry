@@ -2,6 +2,7 @@
 
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,9 +13,26 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 from litfoundry.auth.authorization import AccessLevel
+from litfoundry.jobs.housekeeping import Housekeeper
 from litfoundry.jobs.queue import HEARTBEAT_INTERVAL_SECONDS, JobQueue
 
 logger = logging.getLogger(__name__)
+
+SUPERVISOR_POLL_SECONDS = 1
+STABLE_UPTIME_SECONDS = 60  # A child that ran this long restarts without extra delay
+MAX_RESTART_DELAY_SECONDS = 60
+
+
+def _install_shutdown_handler(handler: Callable) -> None:
+    """Handle every shutdown signal this platform can deliver."""
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        try:
+            signal.signal(number, handler)
+        except (ValueError, OSError):
+            pass  # Signals are only available on the main thread
 
 
 class Worker:
@@ -40,7 +58,7 @@ class Worker:
         self.queue = JobQueue(catalog_engine, self.worker_id)
         self._running = False
         self._heartbeat_thread: Optional[threading.Thread] = None
-        self._main_thread_interrupted = False
+        self._heartbeat_stop = threading.Event()
 
     def register_handler(
         self,
@@ -68,22 +86,16 @@ class Worker:
         logger.info(f"Worker {self.worker_id} starting")
         self._running = True
 
-        # Set up signal handlers for graceful shutdown
         def handle_shutdown(signum, frame):
-            logger.info(f"Received signal {signum}, initiating graceful shutdown")
+            # Finish the current job; its lease stays renewed until it ends.
             self._running = False
-            self._main_thread_interrupted = True
 
-        # Register signal handlers
-        try:
-            signal.signal(signal.SIGTERM, handle_shutdown)
-            signal.signal(signal.SIGINT, handle_shutdown)
-        except (ValueError, OSError):
-            # Signals not available on this platform
-            pass
+        _install_shutdown_handler(handle_shutdown)
 
         # Start heartbeat thread
         self._start_heartbeat_thread()
+        housekeeper = Housekeeper(self.catalog_engine, self.data_root)
+        housekeeper.start()
 
         try:
             # Main loop: claim and execute jobs
@@ -108,37 +120,32 @@ class Worker:
                     except Exception as e:
                         logger.exception(f"Failed to execute job {job.id}: {e}")
                     finally:
-                        # Clean up temp directory
-                        try:
-                            import shutil
-
-                            shutil.rmtree(job_temp_dir, ignore_errors=True)
-                        except Exception as e:
-                            logger.warning(f"Could not clean up temp dir for {job.id}: {e}")
+                        shutil.rmtree(job_temp_dir, ignore_errors=True)
 
                 except Exception as e:
                     logger.exception(f"Error in worker main loop: {e}")
                     time.sleep(1)
 
         finally:
+            housekeeper.stop()
             self._stop_heartbeat_thread()
             logger.info(f"Worker {self.worker_id} stopped")
 
     def _start_heartbeat_thread(self) -> None:
-        """Start the lease heartbeat thread."""
+        """Start the thread that reports this worker and renews its leases."""
         if self._heartbeat_thread is not None:
             return
 
         def heartbeat_loop():
-            while self._running:
+            # Runs until the job loop has ended, not until shutdown is requested:
+            # a job still finishing must keep its lease.
+            while not self._heartbeat_stop.is_set():
                 try:
-                    # Renew leases for all running jobs owned by this worker
+                    self.queue.record_heartbeat()
                     self._renew_all_leases()
                 except Exception as e:
                     logger.exception(f"Error in heartbeat loop: {e}")
-
-                # Sleep until next heartbeat
-                time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                self._heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS)
 
         self._heartbeat_thread = threading.Thread(
             target=heartbeat_loop,
@@ -149,13 +156,16 @@ class Worker:
         logger.debug(f"Heartbeat thread started for worker {self.worker_id}")
 
     def _stop_heartbeat_thread(self) -> None:
-        """Stop the lease heartbeat thread."""
+        """Stop the heartbeat thread and withdraw this worker's heartbeat."""
         if self._heartbeat_thread is None:
             return
 
-        self._running = False
-        if self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=5.0)
+        self._heartbeat_stop.set()
+        self._heartbeat_thread.join(timeout=5.0)
+        try:
+            self.queue.remove_heartbeat()
+        except Exception as e:
+            logger.warning(f"Could not remove the worker heartbeat: {e}")
 
         logger.debug(f"Heartbeat thread stopped for worker {self.worker_id}")
 
@@ -206,7 +216,9 @@ class Supervisor:
         self.num_workers = num_workers
         self._running = False
         self._child_processes: dict[str, subprocess.Popen[str]] = {}
-        self._restart_backoff: dict[str, float] = {}  # Track restart backoff per process type
+        self._restart_backoff: dict[str, float] = {}
+        self._started_at: dict[str, float] = {}
+        self._next_start: dict[str, float] = {}
 
     def run(self) -> None:
         """Run the supervisor main loop.
@@ -218,116 +230,92 @@ class Supervisor:
         logger.info(f"Supervisor starting with {self.num_workers} workers")
         self._running = True
 
-        # Set up signal handlers for graceful shutdown
         def handle_shutdown(signum, frame):
-            logger.info(f"Received signal {signum}, initiating graceful shutdown")
+            # Only request shutdown here. Logging or waiting for children inside
+            # a signal handler can deadlock on locks the main thread holds.
             self._running = False
-            self._shutdown_children()
+
+        _install_shutdown_handler(handle_shutdown)
+
+        root = str(self.data_root)
+        commands = {
+            "server": ["serve", "--data-root", root, "--port", str(self.port), "--mode", self.mode]
+        }
+        for i in range(self.num_workers):
+            commands[f"worker-{i}"] = ["worker", "--data-root", root]
 
         try:
-            signal.signal(signal.SIGTERM, handle_shutdown)
-            signal.signal(signal.SIGINT, handle_shutdown)
-        except (ValueError, OSError):
-            pass
-
-        try:
-            # Main loop: manage child processes
             while self._running:
-                # Inherit stdout/stderr: undrained child pipes would eventually
-                # fill and stall otherwise healthy server/worker processes.
-                # Ensure server is running
-                if (
-                    "server" not in self._child_processes
-                    or self._child_processes["server"].poll() is not None
-                ):
-                    logger.info("Starting server process")
-                    try:
-                        proc = subprocess.Popen(
-                            [
-                                sys.executable,
-                                "-m",
-                                "litfoundry.cli",
-                                "serve",
-                                "--data-root",
-                                str(self.data_root),
-                                "--port",
-                                str(self.port),
-                                "--mode",
-                                self.mode,
-                            ],
-                            stdout=None,
-                            stderr=None,
-                            text=True,
-                            preexec_fn=os.setsid if hasattr(os, "setsid") else None,
-                        )
-                        self._child_processes["server"] = proc
-                        self._restart_backoff["server"] = 0.5
-                        logger.info(f"Server process started (PID {proc.pid})")
-                    except Exception as e:
-                        logger.error(f"Failed to start server: {e}")
-                        time.sleep(self._restart_backoff.get("server", 0.5))
-                        self._restart_backoff["server"] = min(
-                            (self._restart_backoff.get("server", 0.5) * 2), 60
-                        )
-
-                # Ensure workers are running
-                for i in range(self.num_workers):
-                    worker_key = f"worker-{i}"
-                    if (
-                        worker_key not in self._child_processes
-                        or self._child_processes[worker_key].poll() is not None
-                    ):
-                        logger.info(f"Starting worker process {i}")
-                        try:
-                            proc = subprocess.Popen(
-                                [
-                                    sys.executable,
-                                    "-m",
-                                    "litfoundry.cli",
-                                    "worker",
-                                    "--data-root",
-                                    str(self.data_root),
-                                ],
-                                stdout=None,
-                                stderr=None,
-                                text=True,
-                                preexec_fn=os.setsid if hasattr(os, "setsid") else None,
-                            )
-                            self._child_processes[worker_key] = proc
-                            self._restart_backoff[worker_key] = 0.5
-                            logger.info(f"Worker process {i} started (PID {proc.pid})")
-                        except Exception as e:
-                            logger.error(f"Failed to start worker {i}: {e}")
-                            time.sleep(self._restart_backoff.get(worker_key, 0.5))
-                            self._restart_backoff[worker_key] = min(
-                                (self._restart_backoff.get(worker_key, 0.5) * 2), 60
-                            )
-
-                # Check for dead children and sleep
-                time.sleep(5)
-
+                for name, arguments in commands.items():
+                    self._ensure_child(name, arguments)
+                time.sleep(SUPERVISOR_POLL_SECONDS)
         finally:
             self._shutdown_children()
             logger.info("Supervisor stopped")
 
+    def _ensure_child(self, name: str, arguments: list[str]) -> None:
+        """Start a missing child, waiting longer after each quick failure."""
+        now = time.monotonic()
+        proc = self._child_processes.get(name)
+        if proc is not None:
+            exit_code = proc.poll()
+            if exit_code is None:
+                return
+            del self._child_processes[name]
+            if now - self._started_at[name] >= STABLE_UPTIME_SECONDS:
+                self._restart_backoff.pop(name, None)
+            self._delay_restart(name, now)
+            logger.warning(f"{name} exited unexpectedly with code {exit_code}")
+        if now < self._next_start.get(name, now):
+            return
+
+        try:
+            # Inherit stdout/stderr: undrained child pipes would eventually
+            # fill and stall otherwise healthy server/worker processes.
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "litfoundry.cli", *arguments],
+                stdout=None,
+                stderr=None,
+                text=True,
+                start_new_session=sys.platform != "win32",
+                # A separate group lets Windows children be asked to stop.
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except OSError as e:
+            self._delay_restart(name, now)
+            logger.error(f"Failed to start {name}: {e}")
+            return
+        self._child_processes[name] = proc
+        self._started_at[name] = now
+        logger.info(f"Started {name} (PID {proc.pid})")
+
+    def _delay_restart(self, name: str, now: float) -> None:
+        """Double a child's restart delay, up to the maximum."""
+        previous = self._restart_backoff.get(name)
+        delay = 1.0 if previous is None else min(previous * 2, MAX_RESTART_DELAY_SECONDS)
+        self._restart_backoff[name] = delay
+        self._next_start[name] = now + delay
+
     def _shutdown_children(self) -> None:
-        """Send SIGTERM to all child processes and wait for them to exit."""
+        """Ask all child processes to stop and wait for them to exit."""
         if not self._child_processes:
             return
 
         logger.info("Shutting down child processes")
 
-        # Send SIGTERM to all children
         for name, proc in list(self._child_processes.items()):
             if proc and proc.poll() is None:
                 logger.debug(f"Terminating {name} (PID {proc.pid})")
                 try:
-                    if sys.platform != "win32" and hasattr(os, "killpg"):
-                        # Unix: kill process group
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    if sys.platform != "win32":
+                        # The child leads its own process group.
+                        os.killpg(proc.pid, signal.SIGTERM)
                     else:
-                        # Windows: terminate process
-                        proc.terminate()
+                        try:
+                            # Lets a worker finish its job; needs a shared console.
+                            proc.send_signal(signal.CTRL_BREAK_EVENT)
+                        except OSError:
+                            proc.terminate()
                 except Exception as e:
                     logger.warning(f"Could not terminate {name}: {e}")
 

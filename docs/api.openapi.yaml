@@ -20,6 +20,7 @@ info:
     - `NOT_FOUND` (404): Resource does not exist
     - `CONFLICT` (409): Resource has been modified (optimistic concurrency)
     - `DUPLICATE_SID` (409): Directory identity SID is already bound
+    - `AD_IDENTITY_AMBIGUOUS` (409): More than one directory user matches the identifier
     - `RECORD_LOCKED` (409): Record is locked by another operation
     - `PROJECT_BUSY` (409): Project is busy with another operation
     - `QUOTA_EXCEEDED` (409): Operation would exceed a quota
@@ -407,6 +408,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: No directory user matches the identifier (NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: More than one directory user matches (AD_IDENTITY_AMBIGUOUS)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: No configured domain controller can be reached (DIRECTORY_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - cookieAuth: []
       parameters:
@@ -680,6 +699,66 @@ paths:
                 $ref: '#/components/schemas/Error'
       security:
       - cookieAuth: []
+    patch:
+      summary: Change project details
+      description: >
+        Requires edit rights. Only the fields present in the body change; a null
+        description, objectives or research_questions clears the field. A request
+        that changes nothing succeeds and keeps the revision.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: X-CSRF-TOKEN
+        in: header
+        required: true
+        schema: {type: string}
+      - name: If-Match
+        in: header
+        required: true
+        description: The ETag of the revision being edited
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                title: {type: string, minLength: 1, maxLength: 512}
+                description: {type: [string, 'null']}
+                objectives: {type: [string, 'null']}
+                research_questions: {type: [string, 'null']}
+      responses:
+        '200':
+          description: The project's current details and new revision
+          headers:
+            ETag:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOverview'
+        '400':
+          description: Invalid or missing details (VALIDATION_ERROR)
+        '401':
+          description: Authentication required
+        '403':
+          description: CSRF verification failed or visible project without edit rights
+        '404':
+          description: Project nonexistent or undiscoverable
+        '409':
+          description: >
+            CONFLICT if If-Match is missing or outdated (details give current_etag and
+            revision), or if the project is archived or unavailable (details.detail is
+            PROJECT_ARCHIVED or PROJECT_UNAVAILABLE); PROJECT_BUSY while a job has the
+            whole project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Maintenance in progress; retry after the indicated delay
     delete:
       summary: Confirm project deletion and move the folder to trash
       description: >
@@ -1185,13 +1264,19 @@ paths:
       summary: Request idempotent job cancellation
       responses:
         '202':
-          description: Job cancellation status
+          description: Cancellation requested or already done
         '403':
-          description: Access refused
+          description: The caller can see the job but did not request it
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: Job nonexistent or not visible to the caller
+        '409':
+          description: The job already completed or failed (details.detail is JOB_FINISHED)
+        '503':
+          description: Maintenance in progress; retry after the indicated delay
       security:
       - cookieAuth: []
       parameters:
@@ -1250,6 +1335,10 @@ components:
       - type: object
         required: [revision, description, objectives, research_questions]
         properties:
+          access_level:
+            type: string
+            enum: [viewer, editor, owner, admin]
+            description: The caller's access; absent when the project was just created.
           revision: {type: integer, minimum: 1}
           description: {type: [string, 'null']}
           objectives: {type: [string, 'null']}

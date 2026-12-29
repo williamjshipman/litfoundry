@@ -16,19 +16,21 @@ export default {
     const processFilter = ref('');
     const requestIdFilter = ref('');
     const autoRefresh = ref(true);
+    const error = ref('');
 
     const loadLogs = async () => {
       loading.value = true;
       try {
         let url = '/api/v1/admin/logs?limit=500';
-        if (levelFilter.value) url += `&level=${levelFilter.value}`;
-        if (processFilter.value) url += `&process=${processFilter.value}`;
-        if (requestIdFilter.value) url += `&request_id=${requestIdFilter.value}`;
+        if (levelFilter.value) url += `&level=${encodeURIComponent(levelFilter.value)}`;
+        if (processFilter.value) url += `&process=${encodeURIComponent(processFilter.value)}`;
+        if (requestIdFilter.value) url += `&request_id=${encodeURIComponent(requestIdFilter.value)}`;
 
         const data = await apiClient.get(url);
-        logs.value = (data.logs || []).reverse(); // Most recent first
+        logs.value = data.logs || []; // Most recent first
+        error.value = '';
       } catch (err) {
-        console.error('Failed to load logs', err);
+        error.value = err.message || 'Failed to load logs';
       } finally {
         loading.value = false;
       }
@@ -47,11 +49,9 @@ export default {
 
     loadLogs();
 
-    // Auto-refresh every 5 seconds if enabled
-    if (autoRefresh.value) {
-      const interval = setInterval(loadLogs, 5000);
-      onUnmounted(() => clearInterval(interval));
-    }
+    // Auto-refresh every 5 seconds while enabled
+    const interval = setInterval(() => { if (autoRefresh.value) loadLogs(); }, 5000);
+    onUnmounted(() => clearInterval(interval));
 
     return () =>
       h('div', { class: 'p-6 max-w-7xl mx-auto' }, [
@@ -90,11 +90,13 @@ export default {
           ]),
         ]),
 
+        error.value && h('p', { role: 'alert', class: 'mb-4 text-red-700' }, error.value),
+
         h('div', { class: 'bg-gray-900 rounded p-4 font-mono text-sm text-gray-100 overflow-x-auto max-h-96 overflow-y-auto' }, [
           logs.value.length > 0
-            ? logs.value.map((log) =>
+            ? logs.value.map((log, index) =>
                 h('div', 
-                  { key: log.id || log.timestamp, class: 'mb-2 font-mono text-xs' },
+                  { key: index, 'data-log-entry': '', class: 'mb-2 font-mono text-xs' },
                   h('span', { class: getLevelColor(log.level) }, 
                     `[${log.timestamp}] [${log.level}] [${log.process || 'main'}] ${log.request_id ? `[${log.request_id}] ` : ''}${log.message}`,
                   ),

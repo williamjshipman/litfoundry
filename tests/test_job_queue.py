@@ -512,6 +512,7 @@ class TestJobQueueCancellation:
         time.sleep(0.02)
         worker = Worker(engine, tmp_path, worker_id=queue.worker_id)
         worker._renew_all_leases()
+        worker.queue.record_heartbeat()
         cancelling = queue.get_job(job_id)
         assert cancelling.lease_expires_at > claimed.lease_expires_at
         health = queue.get_queue_health()

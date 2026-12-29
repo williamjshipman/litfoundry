@@ -87,15 +87,19 @@ When deletion is initiated (by owner or admin):
 3. Background jobs are cancelled
 4. A bounded wait (30 seconds by default) allows in-flight operations to complete
 5. The project folder is moved from `projects/<uuid>` to `trash/<uuid>`
-6. The catalogue state remains `deleting` temporarily
+6. The catalogue entry stays in state `deleting` until the project is purged
 
-### Deleting → Deleted (Purge)
+### Deleting → Purged
 
-Housekeeping periodically purges trash:
+Purging is off by default, so deleted projects stay in `trash/` until an administrator removes
+them. To turn it on, set `LITFOUNDRY_TRASH_RETENTION_DAYS`. Workers then check once an hour:
 
-1. For each project in `trash/`, check if retention period has elapsed
-2. If elapsed, permanently delete the folder
-3. Record the purge in audit events
+1. For each project in `trash/`, check whether it was deleted longer ago than the retention period
+2. If so, permanently delete the folder and its catalogue entry
+3. Record the purge in the audit log (`project_purged`)
+
+This cannot be undone. Folders in `trash/` without a catalogue entry are never purged, because
+nothing records what they are or when they were deleted.
 
 ### Ready → Quarantined
 
@@ -110,13 +114,21 @@ After repair, administrators can release a quarantined project:
 
 1. The state changes back to `ready`
 
-### Any → Error
+### Ready/Archived → Error
 
-If a database integrity check fails at any time:
+SQLite's integrity check runs on every project once a day, and whenever a project cannot be read
+because its database appears damaged. If it fails:
 
-1. The state automatically changes to `error`
-2. Requests get 409 PROJECT_UNAVAILABLE
-3. An admin-visible alert is generated
+1. The state changes to `error`
+2. Requests get 409 `CONFLICT` with detail `PROJECT_UNAVAILABLE`
+3. The administrator sees the project on the Home page, the **System** page, in
+   `litfoundry status` and in the audit log (`project_damaged`)
+
+A database that is locked or missing is not treated as damaged. A missing one usually means that
+a disk is not connected, so the project stays in its state and works again once the disk is back.
+
+To return a damaged project to use, quarantine it, repair or restore `project.sqlite`, and
+release it.
 
 ## Database Schema Versions
 
@@ -133,28 +145,28 @@ Projects at non-current schema versions are unavailable (409 PROJECT_UNAVAILABLE
 
 ## Access Control
 
-Until `m2-project-access-control` is implemented:
-
 - The project **owner** has full access (read, write, delete, transfer)
 - **Admin** can access any project (read, write, admin actions like quarantine)
 - **Other users** have no access by default
 
-After ACL implementation, projects can be shared with specific users or made public with viewer or editor access levels.
+Projects can be shared with specific users or made public with viewer or editor access levels.
 
 ## API Endpoints
 
 ### Project CRUD
 
-- `POST /api/v1/projects` - Create project (owner-or-admin)
+- `POST /api/v1/projects` - Create project (any signed-in user)
 - `GET /api/v1/projects` - List accessible projects
 - `GET /api/v1/projects/{project_id}` - Get project (viewer-or-admin)
-- `PATCH /api/v1/projects/{project_id}` - Update project (owner-or-admin, If-Match)
+- `PATCH /api/v1/projects/{project_id}` - Change the title, description, objectives or research
+  questions (editor, owner or admin). `If-Match` must carry the current `ETag`; a missing or
+  outdated one gets 409 `CONFLICT` with the current revision and changes nothing
 
 ### Lifecycle Actions
 
 - `POST /api/v1/projects/{project_id}/archive` - Archive project (owner-or-admin)
 - `POST /api/v1/projects/{project_id}/unarchive` - Unarchive project (owner-or-admin)
-- `DELETE /api/v1/projects/{project_id}?confirm={title}` - Delete project (owner-or-admin)
+- `DELETE /api/v1/projects/{project_id}?confirm=true` - Delete project (owner-or-admin)
 
 ### Ownership
 
@@ -180,7 +192,11 @@ To upgrade an installation:
 `litfoundry reconcile` detects and repairs inconsistencies:
 
 - Orphan `provisioning` rows (catalogue entry with no folder) → deleted
+- Unfinished `.staging-<uuid>` folders → deleted
 - Orphan folders (folder with no catalogue entry) → moved to trash
 - Projects stuck in `deleting` (folder still exists) → moved to trash
+
+It pauses all changes while it runs, because an operation in progress looks the same as an
+interrupted one. Users who try to save something get 503 `MAINTENANCE_IN_PROGRESS` meanwhile.
 
 Reconciliation is designed to run after crashes and recovers the system to a consistent state.

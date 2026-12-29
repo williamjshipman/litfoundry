@@ -24,6 +24,7 @@ from litfoundry.jobs.types import (
     NonRetryableError,
     RetryableError,
 )
+from litfoundry.logging import redact
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 LEASE_DURATION_SECONDS = 60  # Leases last 60 seconds
 HEARTBEAT_INTERVAL_SECONDS = 10  # Heartbeat every 10 seconds
 DRAIN_TIMEOUT_SECONDS = 120  # Wait max 120 seconds for active writers to drain
+RETRY_BASE_SECONDS = 5  # Delay before the first retry; doubles for each later one
+RETRY_MAX_SECONDS = 15 * 60
 
 # Default concurrency limits (overridable through deployment settings)
 MAX_RUNNING_JOBS_GLOBAL = 20  # Maximum jobs running across all users
@@ -49,6 +52,23 @@ def _configured_limit(name: str, default: int) -> int:
     if not 0 < value <= 2**63 - 1:
         raise ValueError(f"{name} must be a positive integer no greater than {2**63 - 1}")
     return value
+
+
+def _validate_scope(scope_json: Optional[str]) -> None:
+    """Refuse a write scope that workers could not interpret."""
+    if scope_json is None:
+        return
+    try:
+        scope = json.loads(scope_json)
+    except ValueError as exc:
+        raise ValueError("scope_json must be valid JSON") from exc
+    if not isinstance(scope, dict) or scope.get("scope") not in ("append", "records", "project"):
+        raise ValueError("scope_json must name an append, records or project scope")
+    work_ids = scope.get("work_ids")
+    if scope["scope"] == "records" and not (
+        isinstance(work_ids, list) and work_ids and all(isinstance(w, str) for w in work_ids)
+    ):
+        raise ValueError("A records scope must list its work_ids")
 
 
 class JobCancelled(Exception):  # noqa: N818 (preserve exception API)
@@ -289,8 +309,14 @@ class JobQueue:
         Returns:
             Job ID
 
+        Raises:
+            ValueError: If the write scope is malformed
+
         """
+        _validate_scope(scope_json)
         with self.catalog_engine.begin() as conn:
+            # Checking the key and inserting must be one step for concurrent submissions.
+            conn.execute(text("BEGIN IMMEDIATE"))
             job_id = str(uuid4())
             now = datetime.now(timezone.utc)
 
@@ -306,8 +332,7 @@ class JobQueue:
 
             # Insert new job
             inserted = conn.execute(
-                text(
-                    """
+                text("""
                     INSERT INTO jobs (
                         id, project_id, user_id, type, status, scope_json, priority,
                         not_before, attempt, max_attempts, correlation_id, idempotency_key,
@@ -318,8 +343,7 @@ class JobQueue:
                         :created_at, :updated_at
                     WHERE :project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
                         WHERE id = :project_id AND state_code = 'ready')
-                    """
-                ),
+                    """),
                 {
                     "id": job_id,
                     "project_id": project_id,
@@ -354,12 +378,16 @@ class JobQueue:
             Job if one was claimed, None if queue is empty or limits exceeded
 
         """
+        from litfoundry.jobs.write import WriteCoordinator
+
+        WriteCoordinator(self.catalog_engine).reclaim_abandoned_writers()
         now = datetime.now(timezone.utc)
 
         with self.catalog_engine.begin() as conn:
             # First, reclaim expired leases. These UPDATEs acquire SQLite's
             # write lock, serializing the capacity checks and claim below.
             self._reclaim_expired_leases(conn, now)
+            self._fail_malformed_scopes(conn, now)
 
             # Check global concurrency limit before attempting claim
             result = conn.execute(
@@ -371,8 +399,7 @@ class JobQueue:
             # Only rank jobs whose requesters have capacity. Saturated users
             # keep their jobs queued without blocking other requesters.
             result = conn.execute(
-                text(
-                    """
+                text("""
                     SELECT id FROM jobs
                     WHERE status = :queued_status
                         AND not_before <= :now
@@ -405,8 +432,7 @@ class JobQueue:
                         )
                     ORDER BY priority DESC, created_at ASC
                     LIMIT 1
-                    """
-                ),
+                    """),
                 {
                     "queued_status": JobStatus.QUEUED.value,
                     "now": now,
@@ -421,20 +447,19 @@ class JobQueue:
 
             # Atomic claim: update the job with our lease
             result = conn.execute(
-                text(
-                    """
+                text("""
                     UPDATE jobs SET
                         lease_owner = :lease_owner,
                         lease_expires_at = :lease_expires_at,
                         status = :status,
+                        started_at = COALESCE(started_at, :updated_at),
                         updated_at = :updated_at
                     WHERE id = :id
                         AND lease_owner IS NULL
                         AND status = 'queued'
                         AND (project_id IS NULL OR EXISTS (SELECT 1 FROM project_directory
                             WHERE id = jobs.project_id AND state_code = 'ready'))
-                    """
-                ),
+                    """),
                 {
                     "id": job_id,
                     "lease_owner": self.worker_id,
@@ -574,10 +599,20 @@ class JobQueue:
 
         """
         now = datetime.now(timezone.utc)
+        error_message = redact(error_message)
         with self.catalog_engine.begin() as conn:
+            attempt = conn.execute(
+                text("SELECT attempt FROM jobs WHERE id = :id"), {"id": job_id}
+            ).scalar()
+            # Bind a datetime: not_before is compared as text in this exact format.
+            delay = min(RETRY_BASE_SECONDS * 2 ** min((attempt or 1) - 1, 20), RETRY_MAX_SECONDS)
             conn.execute(
                 text("""
                     UPDATE jobs SET
+                        not_before = CASE
+                            WHEN status = 'running' AND :retryable AND attempt < max_attempts
+                            THEN :retry_at ELSE not_before
+                        END,
                         status = CASE
                             WHEN status = 'cancelling' THEN 'cancelled'
                             WHEN :retryable AND attempt < max_attempts THEN 'queued'
@@ -610,6 +645,7 @@ class JobQueue:
                     """),
                 {
                     "retryable": is_retryable,
+                    "retry_at": now + timedelta(seconds=delay),
                     "error_code": error_code,
                     "error_message": error_message,
                     "error_cause": error_cause,
@@ -702,11 +738,13 @@ class JobQueue:
             )
 
         except Exception as e:
+            # Project viewers can read the stored message, so keep the detail in the log.
             logger.exception(f"Job {job.id} failed with exception: {e}")
             self.mark_failed(
                 job.id,
                 "JOB_FAILED",
-                str(e),
+                "An unexpected error stopped this job. The administrator can find details "
+                "in the logs.",
                 "INTERNAL_ERROR",
             )
 
@@ -786,6 +824,32 @@ class JobQueue:
                 jobs.append(self._row_to_job(row))
             return jobs
 
+    def record_heartbeat(self) -> None:
+        """Report that this worker is alive, whether or not it has a job."""
+        now = datetime.now(timezone.utc)
+        with self.catalog_engine.begin() as conn:
+            conn.execute(
+                text("""
+                    INSERT INTO worker_heartbeats (worker_id, started_at, last_heartbeat_at)
+                    VALUES (:id, :now, :now)
+                    ON CONFLICT(worker_id) DO UPDATE
+                        SET last_heartbeat_at = excluded.last_heartbeat_at
+                """),
+                {"id": self.worker_id, "now": now},
+            )
+            conn.execute(
+                text("DELETE FROM worker_heartbeats WHERE last_heartbeat_at < :day_ago"),
+                {"day_ago": now - timedelta(days=1)},
+            )
+
+    def remove_heartbeat(self) -> None:
+        """Withdraw this worker's heartbeat after a clean stop."""
+        with self.catalog_engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM worker_heartbeats WHERE worker_id = :id"),
+                {"id": self.worker_id},
+            )
+
     def get_queue_health(self) -> Dict[str, Any]:
         """Get job queue health statistics.
 
@@ -827,37 +891,20 @@ class JobQueue:
             )
             failed_count = result.scalar()
 
-            # Active workers (have running jobs with active leases)
             result = conn.execute(
                 text("""
-                    SELECT DISTINCT lease_owner FROM jobs
-                    WHERE status IN ('running','cancelling') AND lease_expires_at > :now
-                """),
-                {"now": now},
+                    SELECT worker_id, last_heartbeat_at FROM worker_heartbeats
+                    ORDER BY started_at, worker_id
+                """)
             )
-            worker_ids = [row[0] for row in result.fetchall()]
-
             worker_heartbeats = []
-            for worker_id in worker_ids:
-                # Find most recent job update for this worker
-                result = conn.execute(
-                    text("""
-                        SELECT MAX(updated_at) FROM jobs
-                        WHERE lease_owner = :worker_id
-                    """),
-                    {"worker_id": worker_id},
-                )
-                last_heartbeat = self._parse_timestamp(result.scalar())
-
-                # Check if worker is still alive
-                is_alive = False
-                if last_heartbeat:
-                    is_alive = (now - last_heartbeat).total_seconds() < LEASE_DURATION_SECONDS
-
+            for worker_id, heartbeat_at in result.fetchall():
+                last_heartbeat = self._parse_timestamp(heartbeat_at)
+                is_alive = (now - last_heartbeat).total_seconds() < LEASE_DURATION_SECONDS
                 worker_heartbeats.append(
                     {
                         "worker_id": worker_id,
-                        "last_heartbeat": last_heartbeat.isoformat() if last_heartbeat else None,
+                        "last_heartbeat": last_heartbeat.isoformat(),
                         "status": "active" if is_alive else "stale",
                     }
                 )
@@ -886,8 +933,7 @@ class JobQueue:
 
         # Jobs with expired leases that haven't reached max attempts
         conn.execute(
-            text(
-                """
+            text("""
                 UPDATE jobs SET
                     status = :queued,
                     lease_owner = NULL,
@@ -897,8 +943,7 @@ class JobQueue:
                 WHERE status = :running
                     AND lease_expires_at < :now
                     AND attempt < max_attempts
-                """
-            ),
+                """),
             {
                 "queued": JobStatus.QUEUED.value,
                 "running": JobStatus.RUNNING.value,
@@ -908,8 +953,7 @@ class JobQueue:
 
         # Jobs with expired leases that have reached max attempts
         conn.execute(
-            text(
-                """
+            text("""
                 UPDATE jobs SET
                     status = :failed,
                     lease_owner = NULL,
@@ -921,8 +965,7 @@ class JobQueue:
                 WHERE status = :running
                     AND lease_expires_at < :now
                     AND attempt >= max_attempts
-                """
-            ),
+                """),
             {
                 "failed": JobStatus.FAILED.value,
                 "running": JobStatus.RUNNING.value,
@@ -935,6 +978,22 @@ class JobQueue:
         self._cleanup_finished_writes(conn)
 
     @staticmethod
+    def _fail_malformed_scopes(conn, now: datetime) -> None:
+        """Fail queued jobs whose scope would break claiming for every worker."""
+        conn.execute(
+            text("""
+                UPDATE jobs SET status = 'failed', error_code = 'JOB_FAILED',
+                    error_cause = 'INVALID_WRITE_SCOPE',
+                    error_message = 'The job has an invalid write scope',
+                    completed_at = :now, updated_at = :now
+                WHERE status = 'queued' AND scope_json IS NOT NULL
+                    AND CASE WHEN json_valid(scope_json)
+                        THEN json_type(scope_json) <> 'object' ELSE 1 END
+            """),
+            {"now": now},
+        )
+
+    @staticmethod
     def _cleanup_finished_writes(conn) -> None:
         """Release record locks once a job is no longer a running writer."""
         conn.execute(
@@ -945,9 +1004,8 @@ class JobQueue:
             )
         """)
         )
-        # Only the write context can unregister itself. A reclaimed job lease
-        # does not prove the old process stopped writing; offline recovery may
-        # clear abandoned registrations after all writers have stopped.
+        # A reclaimed job lease does not prove the old process stopped writing.
+        # WriteCoordinator.reclaim_abandoned_writers removes only dead owners.
 
     def _renew_lease(self, job_id: str, worker_id: str) -> None:
         """Renew the lease for a running job."""
@@ -955,16 +1013,14 @@ class JobQueue:
 
         with self.catalog_engine.begin() as conn:
             conn.execute(
-                text(
-                    """
+                text("""
                     UPDATE jobs SET
                         lease_expires_at = :expires_at,
                         updated_at = :now
                     WHERE id = :id
                         AND lease_owner = :owner
                         AND status IN ('running','cancelling')
-                    """
-                ),
+                    """),
                 {
                     "expires_at": now + timedelta(seconds=LEASE_DURATION_SECONDS),
                     "now": now,
@@ -1006,15 +1062,13 @@ class JobQueue:
 
         with self.catalog_engine.begin() as conn:
             conn.execute(
-                text(
-                    """
+                text("""
                     UPDATE jobs SET
                         progress_json = :progress_json,
                         updated_at = :now
                     WHERE id = :id AND lease_owner = :worker
                         AND status IN ('running','cancelling')
-                    """
-                ),
+                    """),
                 {
                     "progress_json": progress_json,
                     "now": now,

@@ -7,6 +7,7 @@ import click
 
 from litfoundry import __version__
 from litfoundry.config import Config
+from litfoundry.process_lock import ProcessLock
 
 
 @click.group()
@@ -240,121 +241,31 @@ def bootstrap_token(data_root: str | None) -> None:
     help="Data root directory. If not set, uses platform default.",
 )
 def reconcile(data_root: str | None) -> None:
-    """Reconcile project databases and catalogue.
+    """Repair project folders and catalogue entries after a crash.
 
-    Detects and repairs inconsistencies:
-    - Orphan provisioning rows (project_directory but no folder)
-    - Orphan project folders (folder but no catalogue entry)
-    - Projects stuck in deleting state
+    Fixes and reports each of these:
+    - Projects whose creation never finished
+    - Project folders without a catalogue entry (moved to trash)
+    - Projects whose deletion never finished
 
-    Reports each action taken.
+    Waits for running writes and briefly blocks new ones.
     """
-    import shutil
-    from pathlib import Path
-
-    from sqlalchemy import text
-    from sqlalchemy.orm import sessionmaker
-
     from litfoundry.catalog import create_catalog_engine
+    from litfoundry.jobs.write import WriteCoordinator
+    from litfoundry.project_housekeeping import reconcile_projects
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
 
     try:
-        click.echo("LitFoundry Reconciliation", err=False)
-        click.echo("=" * 50, err=False)
-        click.echo("", err=False)
-
-        # Connect to catalogue
-        catalog_path = root / "catalog.sqlite"
-        engine = create_catalog_engine(catalog_path)
-        session_factory = sessionmaker(bind=engine)
-        session = session_factory()
-
-        actions_taken = 0
-
-        # Check 1: Orphan provisioning rows (project_directory with no folder)
-        click.echo("Checking for orphan provisioning rows...", err=False)
-        result = session.execute(
-            text("""
-            SELECT id, relative_path
-            FROM project_directory
-            WHERE state_code = 'provisioning'
-        """)
-        ).fetchall()
-
-        for project_id, relative_path in result:
-            project_path = root / relative_path
-            if not project_path.exists():
-                click.echo(f"  Removing orphan provisioning row: {project_id}", err=False)
-                session.execute(
-                    text("DELETE FROM project_directory WHERE id = :id"), {"id": project_id}
-                )
-                actions_taken += 1
-
-        # Check 2: Orphan project folders (folder with no catalogue entry)
-        click.echo("Checking for orphan project folders...", err=False)
-        projects_dir = root / "projects"
-        if projects_dir.exists():
-            for project_dir in projects_dir.iterdir():
-                if not project_dir.is_dir() or project_dir.name.startswith("."):
-                    continue
-
-                project_id = project_dir.name
-                project_row = session.execute(
-                    text("SELECT id FROM project_directory WHERE id = :id"), {"id": project_id}
-                ).fetchone()
-
-                if not project_row:
-                    click.echo(f"  Removing orphan project folder: {project_id}", err=False)
-                    try:
-                        # Move to trash instead of deleting
-                        trash_dir = root / "trash"
-                        trash_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(project_dir), str(trash_dir / project_id))
-                    except Exception as e:
-                        click.echo(f"    Warning: Could not move to trash: {e}", err=True)
-                    actions_taken += 1
-
-        # Check 3: Projects stuck in deleting state
-        click.echo("Checking for projects stuck in deleting...", err=False)
-        result = session.execute(
-            text("""
-            SELECT id, relative_path
-            FROM project_directory
-            WHERE state_code = 'deleting'
-        """)
-        ).fetchall()
-
-        for project_id, relative_path in result:
-            project_path = root / relative_path
-            if project_path.exists():
-                click.echo(f"  Moving stuck project to trash: {project_id}", err=False)
-                try:
-                    trash_dir = root / "trash"
-                    trash_dir.mkdir(parents=True, exist_ok=True)
-                    import os
-
-                    os.replace(str(project_path), str(trash_dir / project_id))
-
-                    # Update catalogue to reflect trash move
-                    session.execute(
-                        text("UPDATE project_directory SET state_code = 'deleted' WHERE id = :id"),
-                        {"id": project_id},
-                    )
-                    actions_taken += 1
-                except Exception as e:
-                    click.echo(f"    Warning: Could not move to trash: {e}", err=True)
-
-        session.commit()
-        session.close()
-
-        # Final status
-        click.echo("", err=False)
-        if actions_taken > 0:
-            click.echo(f"Reconciliation completed: {actions_taken} action(s) taken", err=False)
-        else:
-            click.echo("Reconciliation completed: No issues found", err=False)
-
+        engine = create_catalog_engine(root / "catalog.sqlite", require_existing=True)
+        try:
+            repairs = reconcile_projects(
+                WriteCoordinator(engine), root.resolve(), lambda line: click.echo(f"  {line}")
+            )
+        finally:
+            engine.dispose()
+        summary = f"{repairs} action(s) taken" if repairs else "No issues found"
+        click.echo(f"Reconciliation completed: {summary}")
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -404,6 +315,8 @@ def migrate(data_root: str | None, offline: bool) -> None:
     # not have a barrier table. Never discard another operation's marker.
     lock_path = root / ".migration-lock"
     lock_acquired = False
+    # Held while migrating, so recovery can tell a live migration from a crashed one.
+    process_lock = ProcessLock(lock_path)
     try:
         if not catalog_path.is_file():
             raise RuntimeError("Catalogue not found; run litfoundry init first")
@@ -413,9 +326,10 @@ def migrate(data_root: str | None, offline: bool) -> None:
                 lock.write(owner)
         except FileExistsError as exc:
             raise RuntimeError(
-                "Another migration holds the migration marker. If the operation crashed, "
-                "confirm all processes have stopped and recover the marker offline."
+                "Another migration holds the migration marker. If it crashed, stop all "
+                "LitFoundry processes and run litfoundry recover --offline."
             ) from exc
+        process_lock.acquire(create=False)
 
         version = get_catalogue_schema_version(catalog_path)
         expected = get_expected_catalogue_schema_version()
@@ -469,7 +383,11 @@ def migrate(data_root: str | None, offline: bool) -> None:
                 stack.callback(coordinator.release_system_lease, "write-barrier", barrier_token)
                 coordinator.raise_barrier(owner, barrier_token)
                 if not coordinator.freeze_barrier(owner, barrier_token):
-                    raise RuntimeError("Could not drain active writers; no migrations performed")
+                    raise RuntimeError(
+                        "Could not drain active writers; no migrations performed. If no write "
+                        "is running, stop all LitFoundry processes and run "
+                        "litfoundry recover --offline."
+                    )
 
             def check_barrier():
                 # Renew both leases together only for this live fencing generation.
@@ -511,7 +429,7 @@ def migrate(data_root: str | None, offline: bool) -> None:
                         and conn.execute(text("SELECT COUNT(*) FROM active_writers")).scalar_one()
                     ):
                         raise RuntimeError(
-                            "Active writers remain; recover registrations offline first"
+                            "Active writers remain; run litfoundry recover --offline first"
                         )
 
             backup_dir = (
@@ -627,8 +545,77 @@ def migrate(data_root: str | None, offline: bool) -> None:
         click.echo(f"Migration failed: {exc}", err=True)
         sys.exit(1)
     finally:
+        process_lock.release(unlink=False)
         if lock_acquired:
             lock_path.unlink()
+
+
+@main.command("recover")
+@click.option(
+    "--data-root",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, writable=True),
+    envvar="LITFOUNDRY_DATA_ROOT",
+    help="Data root directory. If not set, uses platform default.",
+)
+@click.option(
+    "--offline",
+    is_flag=True,
+    help="Confirm all LitFoundry server, worker and supervisor processes are stopped.",
+)
+def recover(data_root: str | None, offline: bool) -> None:
+    """Clear write registrations and maintenance locks left by a crash.
+
+    LitFoundry normally recovers from crashes by itself. Use this command only
+    when another command tells you to, after stopping every LitFoundry process.
+    """
+    from sqlalchemy import inspect, text
+
+    from litfoundry.catalog import create_catalog_engine
+    from litfoundry.jobs.write import WriteCoordinator
+
+    root = Path(data_root) if data_root else Config.get_default_data_root()
+    marker = root / ".migration-lock"
+    marker_lock = ProcessLock(marker)
+    try:
+        if not offline:
+            raise RuntimeError(
+                "Stop all LitFoundry processes, then rerun litfoundry recover --offline"
+            )
+        engine = create_catalog_engine(root / "catalog.sqlite", require_existing=True)
+        try:
+            if marker.exists() and not marker_lock.acquire(create=False):
+                raise RuntimeError("A migration is still running")
+            tables = inspect(engine).get_table_names()
+            if "active_writers" in tables:
+                if WriteCoordinator(engine).live_writers():
+                    raise RuntimeError("A LitFoundry process is still running a write")
+                with engine.begin() as conn:
+                    cleared = conn.execute(text("DELETE FROM active_writers")).rowcount
+                click.echo(f"Cleared {cleared} abandoned write registration(s)")
+            if marker.exists():
+                owner = marker.read_text(encoding="utf-8").strip()
+                if "system_leases" in tables:
+                    columns = {c["name"] for c in inspect(engine).get_columns("system_leases")}
+                    # A crashed migration would otherwise block writes until its lease expires.
+                    release = "holder_id=NULL, expires_at=CURRENT_TIMESTAMP"
+                    if "owner" in columns:
+                        release += ", owner=NULL, state='released'"
+                    with engine.begin() as conn:
+                        conn.execute(
+                            text(f"UPDATE system_leases SET {release} WHERE holder_id=:owner"),
+                            {"owner": owner},
+                        )
+                marker_lock.release(unlink=False)
+                marker.unlink()
+                click.echo("Cleared the lock of an interrupted migration")
+        finally:
+            engine.dispose()
+        click.echo("Recovery completed")
+    except Exception as exc:
+        click.echo(f"Recovery failed: {exc}", err=True)
+        sys.exit(1)
+    finally:
+        marker_lock.release(unlink=False)
 
 
 @main.command()
@@ -706,13 +693,18 @@ def worker(data_root: str | None) -> None:
     from litfoundry.catalog import create_catalog_engine
     from litfoundry.jobs.handlers import create_test_job_handler
     from litfoundry.jobs.worker import Worker
+    from litfoundry.logging import claim_worker_log, setup_logging, shutdown_logging
     from litfoundry.schema_gates import check_catalogue_schema_on_startup
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
+    log = None
 
     try:
+        Config.trash_retention()  # refuse a bad setting before starting
         # Refuse incompatible or missing catalogue before creating a worker.
         check_catalogue_schema_on_startup(root)
+        log = claim_worker_log(root)
+        setup_logging(root, process_name="litfoundry-worker", file_name=log.file_name)
         catalog_path = root / "catalog.sqlite"
         engine = create_catalog_engine(catalog_path, require_existing=True)
 
@@ -731,6 +723,10 @@ def worker(data_root: str | None) -> None:
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
+    finally:
+        shutdown_logging()
+        if log is not None:
+            log.release()
 
 
 @main.command()
@@ -771,10 +767,16 @@ def supervise(data_root: str | None, port: int, mode: str, workers: int) -> None
     Typically used by OS service managers instead of running serve/worker separately.
     """
     from litfoundry.jobs.worker import Supervisor
+    from litfoundry.logging import setup_logging, shutdown_logging
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
 
     try:
+        Config.trash_retention()  # refuse a bad setting before starting workers
+        setup_logging(
+            root, process_name="litfoundry-supervisor", file_name="litfoundry-supervisor.log"
+        )
+
         # Create supervisor
         supervisor = Supervisor(
             data_root=root,
@@ -792,6 +794,8 @@ def supervise(data_root: str | None, port: int, mode: str, workers: int) -> None
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
+    finally:
+        shutdown_logging()
 
 
 if __name__ == "__main__":

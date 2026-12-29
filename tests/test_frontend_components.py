@@ -22,29 +22,6 @@ def test_about_page_serves_current_identity(browser_page, browser_url, app):
     assert ProductConstants.NAME in browser_page.title()
 
 
-def test_route_label_never_parses_html(browser_page, browser_url):
-    """Route text is displayed literally; no element or event handler is injected."""
-    browser_page.goto(f"{browser_url}/about")
-    result = browser_page.evaluate(
-        """async () => {
-            const { Router } = await import('/frontend/js/router.js');
-            const router = new Router();
-            const payload = '<img src=x onerror="window.routeInjected=true">';
-            const fixture = document.createElement('div');
-            fixture.id = 'router-view';
-            document.body.append(fixture);
-            router.routes = [{ match: () => ({}), guard: null, path: payload }];
-            await router.render();
-            return {
-                matches: fixture.textContent === payload,
-                injectedElements: fixture.querySelectorAll('img').length,
-                injected: !!window.routeInjected,
-            };
-        }"""
-    )
-    assert result == {"matches": True, "injectedElements": 0, "injected": False}
-
-
 def test_text_helpers_render_text_and_check_normalized_origin(browser_page, browser_url):
     """Former Jest checks now exercise real Vue DOM rendering and hostile URLs."""
     browser_page.goto(f"{browser_url}/about")

@@ -234,6 +234,9 @@ export default {
           project.state_code === 'archived' && h('span', {
             class: 'px-2 py-1 text-xs font-medium bg-gray-200 text-gray-700 rounded',
           }, 'Archived'),
+          project.state_code === 'error' && h('span', {
+            class: 'px-2 py-1 text-xs font-medium bg-red-100 text-red-700 rounded',
+          }, 'Damaged'),
         ]),
         h('div', { class: 'flex justify-between items-center mt-4 text-xs text-gray-500' }, [
           h('span', `Owner: ${project.owner_name || 'Unknown'}`),
@@ -305,10 +308,25 @@ export default {
     };
 
     /**
+     * Report damaged projects. Administrators see every project here, and owners
+     * their own.
+     */
+    const renderDamageNotice = () => {
+      const damaged = projects.value.filter(project => project.state_code === 'error');
+      if (damaged.length === 0) return null;
+      return h('div', { role: 'alert', class: 'mb-6 p-4 bg-red-100 text-red-700 rounded' }, [
+        h('p', 'Damaged projects were taken out of use. An administrator must repair them:'),
+        h('ul', damaged.map(project => h('li', { key: project.id },
+          (project.title || 'Untitled project') + ' (' + project.id + ')'))),
+      ]);
+    };
+
+    /**
      * Main render function
      */
     const render = () => {
       return h('div', { class: 'home-page' }, [
+        renderDamageNotice(),
         // Header with title and create button
         h('div', { class: 'flex justify-between items-center mb-8' }, [
           h('h1', { class: 'text-3xl font-bold text-gray-900' }, 'Projects'),

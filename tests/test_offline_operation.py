@@ -2,7 +2,7 @@
 
 from litfoundry.app import create_app
 from litfoundry.initialization import initialize_data_root
-from tests.conftest import login_test_admin
+from tests.conftest import login_test_admin, report_test_worker
 
 
 class TestOfflineOperation:
@@ -23,6 +23,7 @@ class TestOfflineOperation:
     def test_health_check_works_offline(self, tmp_path):
         """Health checks should work offline."""
         initialize_data_root(tmp_path)
+        report_test_worker(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
 
@@ -76,6 +77,7 @@ class TestOfflineOperation:
     def test_offline_catalogue_accessible(self, tmp_path):
         """Catalogue database should be accessible without network."""
         initialize_data_root(tmp_path)
+        report_test_worker(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
 
@@ -167,6 +169,7 @@ class TestNetworkResilience:
     def test_offline_health_endpoints_work(self, tmp_path):
         """Health endpoints must work completely offline without network."""
         initialize_data_root(tmp_path)
+        report_test_worker(tmp_path)
         app = create_app(config={"LITFOUNDRY_DATA_ROOT": str(tmp_path)})
         client = app.test_client()
 

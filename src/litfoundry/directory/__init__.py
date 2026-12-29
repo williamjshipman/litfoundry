@@ -2,9 +2,11 @@
 
 from litfoundry.directory.client import (
     ALLOWED_ATTRIBUTES,
+    DirectoryAmbiguousError,
     DirectoryBindError,
     DirectoryClient,
     DirectoryConnectionError,
+    DirectoryEntryNotFoundError,
     DirectorySearchError,
 )
 
@@ -13,5 +15,7 @@ __all__ = [
     "DirectoryConnectionError",
     "DirectorySearchError",
     "DirectoryBindError",
+    "DirectoryAmbiguousError",
+    "DirectoryEntryNotFoundError",
     "ALLOWED_ATTRIBUTES",
 ]

@@ -56,8 +56,14 @@ def mutating_route(func=None, *, project_scoped=False, authenticated=True, admin
                 return response
             except RuntimeError as exc:
                 if str(exc) in {"PROJECT_BUSY", "RECORD_LOCKED", "PROJECT_UNAVAILABLE"}:
-                    code = str(exc) if str(exc) != "PROJECT_UNAVAILABLE" else "CONFLICT"
-                    raise ApiError(code, 409, str(exc)) from exc
+                    if str(exc) == "PROJECT_UNAVAILABLE":
+                        raise ApiError(
+                            "CONFLICT",
+                            409,
+                            "Project unavailable",
+                            {"detail": "PROJECT_UNAVAILABLE"},
+                        ) from exc
+                    raise ApiError(str(exc), 409, str(exc)) from exc
                 raise
 
         return decorated_function

@@ -175,6 +175,31 @@ LITFOUNDRY_MAX_RUNNING_JOBS_GLOBAL=8
 LITFOUNDRY_MAX_RUNNING_JOBS_PER_USER=2
 ```
 
+### LITFOUNDRY_TRASH_RETENTION_DAYS
+
+**Type:** Positive integer (days)
+**Default:** (empty; deleted projects are kept forever)
+
+**Purpose:** How long deleted projects stay in `trash/` before workers permanently delete them.
+
+**Details:**
+- Purging cannot be undone, so it only happens once you set this value
+- Projects already in the trash count from the day they were deleted
+- Set the same value for all workers and restart them after changing it
+- `litfoundry worker` and `litfoundry supervise` refuse to start with an invalid value
+
+**Example:**
+```
+LITFOUNDRY_TRASH_RETENTION_DAYS=30
+```
+
+### LITFOUNDRY_NUM_WORKERS
+
+**Type:** Integer
+**Default:** `4`
+
+**Purpose:** Number of worker processes that `litfoundry supervise` runs.
+
 ## Platform-Specific Setup
 
 ### Windows
@@ -313,10 +338,14 @@ This:
 ## Running the Server
 
 ```bash
-litfoundry serve
+litfoundry supervise
 # or with options:
-LITFOUNDRY_RUN_MODE=server LITFOUNDRY_PORT=5080 litfoundry serve
+LITFOUNDRY_RUN_MODE=server LITFOUNDRY_PORT=5080 litfoundry supervise --workers 2
 ```
+
+This runs the web server and the background workers. Workers run jobs, recheck directory users,
+check projects for damage and purge the trash. `litfoundry serve` and `litfoundry worker` run
+the parts separately.
 
 ## Status Check
 
@@ -327,6 +356,8 @@ litfoundry status
 Exits with code 0 if healthy, non-zero if there are issues. Checks:
 - Data root existence and permissions
 - Catalogue database accessibility and schema version
+- Whether at least one worker is running
+- Damaged projects (reported as a warning, because the other projects still work)
 
 ## Troubleshooting
 

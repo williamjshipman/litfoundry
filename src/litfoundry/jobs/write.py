@@ -13,14 +13,23 @@ import logging
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
+from litfoundry.process_lock import ProcessLock
+
 logger = logging.getLogger(__name__)
+
+# Held for as long as each of this process's write registrations. Separate
+# coordinators may register and unregister the same writer.
+_writer_locks: Dict[str, ProcessLock] = {}
 
 # Barrier and lease constants
 BARRIER_DRAIN_TIMEOUT_SECONDS = 120  # Max time to wait for active writers to drain
@@ -74,6 +83,80 @@ class WriteCoordinator:
 
         """
         self.catalog_engine = catalog_engine
+        self._lock_dir = self._find_lock_dir(catalog_engine)
+
+    @staticmethod
+    def _find_lock_dir(engine: Engine) -> Optional[Path]:
+        """Locate writer locks beside the catalogue; in-memory catalogues have none."""
+        database = engine.url.database
+        if not database or database == ":memory:":
+            return None
+        if database.startswith("file:"):
+            database = url2pathname(urlparse(database).path)
+        return Path(database).parent / ".writers"
+
+    def _hold_writer_lock(self, writer_id: str) -> None:
+        """Prove this process is alive for as long as its registration exists."""
+        if self._lock_dir is None:
+            return
+        self._lock_dir.mkdir(exist_ok=True)
+        lock = ProcessLock(self._lock_dir / f"{writer_id}.lock")
+        if not lock.acquire():
+            raise OSError("Could not lock the write registration")
+        _writer_locks[writer_id] = lock
+
+    @staticmethod
+    def _release_writer_lock(writer_id: str) -> None:
+        lock = _writer_locks.pop(writer_id, None)
+        if lock is not None:
+            lock.release()
+
+    def reclaim_abandoned_writers(self) -> int:
+        """Remove registrations whose process has provably died.
+
+        An expired lease alone cannot prove that a paused process stopped
+        writing. Its file lock can: the operating system releases it only when
+        the process ends. Registrations without a lock file stay in place.
+
+        Returns:
+            Number of registrations removed
+
+        """
+        if self._lock_dir is None:
+            return 0
+        with self.catalog_engine.connect() as conn:
+            writer_ids = conn.execute(text("SELECT id FROM active_writers")).scalars().all()
+        reclaimed = 0
+        for writer_id in writer_ids:
+            lock = ProcessLock(self._lock_dir / f"{writer_id}.lock")
+            if not lock.acquire(create=False):
+                continue
+            deleted = False
+            try:
+                with self.catalog_engine.begin() as conn:
+                    conn.execute(text("DELETE FROM active_writers WHERE id=:id"), {"id": writer_id})
+                deleted = True
+            finally:
+                # Keep the evidence if the registration could not be removed.
+                lock.release(unlink=deleted)
+            reclaimed += 1
+            logger.warning("Removed the write registration of a process that died")
+        return reclaimed
+
+    def live_writers(self) -> int:
+        """Count registrations whose process still holds its lock."""
+        if self._lock_dir is None:
+            return 0
+        with self.catalog_engine.connect() as conn:
+            writer_ids = conn.execute(text("SELECT id FROM active_writers")).scalars().all()
+        live = 0
+        for writer_id in writer_ids:
+            lock = ProcessLock(self._lock_dir / f"{writer_id}.lock")
+            if lock.acquire(create=False):
+                lock.release(unlink=False)
+            elif lock.path.exists():
+                live += 1
+        return live
 
     def _read_barrier_state(self, conn: Connection) -> Dict[str, Any]:
         """Read committed barrier state, ignoring expired maintenance leases."""
@@ -172,6 +255,26 @@ class WriteCoordinator:
         scope = scope or WriteScope.PROJECT
         if scope not in (WriteScope.APPEND, WriteScope.RECORDS, WriteScope.PROJECT):
             raise ValueError("Invalid write scope")
+        # Take the lock first: a visible registration always has a provable owner.
+        self._hold_writer_lock(writer_id)
+        try:
+            self._insert_active_writer(
+                writer_id, job_id, project_id, scope, work_ids, require_ready, worker_id
+            )
+        except BaseException:
+            self._release_writer_lock(writer_id)
+            raise
+
+    def _insert_active_writer(
+        self,
+        writer_id: str,
+        job_id: Optional[str],
+        project_id: Optional[str],
+        scope: str,
+        work_ids: Optional[List[str]],
+        require_ready: bool,
+        worker_id: Optional[str],
+    ) -> None:
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(seconds=600)
         with self.catalog_engine.begin() as conn:
@@ -224,11 +327,19 @@ class WriteCoordinator:
             writer_id: Writer registration ID
 
         """
-        with self.catalog_engine.begin() as conn:
-            conn.execute(
-                text("DELETE FROM active_writers WHERE id = :id"),
-                {"id": writer_id},
-            )
+        try:
+            with self.catalog_engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM active_writers WHERE id = :id"),
+                    {"id": writer_id},
+                )
+        except BaseException:
+            # The write is over, so let another process reclaim the registration.
+            lock = _writer_locks.pop(writer_id, None)
+            if lock is not None:
+                lock.release(unlink=False)
+            raise
+        self._release_writer_lock(writer_id)
 
     def _check_barrier_for_write(
         self, timeout_seconds: float = BARRIER_WAIT_TIMEOUT_SECONDS
@@ -400,6 +511,7 @@ class WriteCoordinator:
         """Freeze only when registered writers have drained; release on timeout."""
         deadline = time.monotonic() + drain_timeout
         while True:
+            self.reclaim_abandoned_writers()
             with self.catalog_engine.begin() as conn:
                 conn.execute(text("BEGIN IMMEDIATE"))
                 state = self._read_barrier_state(conn)
@@ -410,9 +522,9 @@ class WriteCoordinator:
                 ):
                     return False
                 # A stale lease alone cannot prove the process stopped writing
-                # (e.g. a long-paused host). Fail conservatively rather than freeze
-                # over a registered writer. Abandoned registrations can be cleared
-                # only during offline recovery, after all writer processes stop.
+                # (e.g. a long-paused host). Dead processes were reclaimed above, so
+                # fail conservatively rather than freeze over any that remain. Only
+                # `litfoundry recover --offline` clears one without a provable owner.
                 active = conn.execute(text("SELECT COUNT(*) FROM active_writers")).scalar_one()
                 if not active:
                     return self._set_barrier_state(

@@ -187,19 +187,15 @@ To disable or remove Active Directory:
 
 ## Migrating from Local to Active Directory
 
-To migrate existing local users to Active Directory:
+**Known gap:** Converting an account between local and Active Directory sign-in is specified but
+not implemented. The API refuses such a request with `VALIDATION_ERROR`.
 
-1. **Keep local users active** until migration is complete
-2. **For each user to migrate:**
-   1. Navigate to **Admin** → **Users**
-   2. Find the user in the list
-   3. Click on their row to open details
-   4. Look for a "Convert to Active Directory" option (or use the API)
-   5. Resolve the user in AD and confirm the conversion
-3. **After migration:**
-   - The user's old LitFoundry password is removed
-   - The user must sign in using their AD credentials
-   - The conversion is audited in the admin logs
+Until then, move a user by hand:
+
+1. Create an Active Directory account for them under **Admin** → **Users**
+2. Transfer their projects with `POST /api/v1/admin/users/{user_id}/transfer-projects`, and share
+   again what others had shared with the old account
+3. Disable the local account
 
 ## Support and Diagnostics
 

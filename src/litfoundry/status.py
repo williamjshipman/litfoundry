@@ -267,11 +267,16 @@ def check_status(data_root: Path) -> dict[str, Any]:
             ]
             running_count = health.get("running_count", 0)
 
-            if running_count > 0 and len(active_workers) == 0:
+            if not active_workers:
                 checks["job_queue"] = {
-                    "status": "warning",
-                    "reason": "Jobs running but no active workers (stale leases)",
+                    "status": "failed",
+                    "reason": "No background worker is running; start LitFoundry with "
+                    "'litfoundry supervise' or run 'litfoundry worker'",
+                    "queued": health.get("queued_count", 0),
+                    "running": running_count,
+                    "workers": 0,
                 }
+                all_healthy = False
             else:
                 checks["job_queue"] = {
                     "status": "ok",
@@ -315,6 +320,20 @@ def check_status(data_root: Path) -> dict[str, Any]:
                     "SELECT project_schema_version FROM project_directory "
                     "WHERE state_code NOT IN ('deleted', 'deleting', 'provisioning')"
                 ).fetchall()
+                damaged = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT id FROM project_directory WHERE state_code = 'error' ORDER BY id"
+                    )
+                ]
+                if damaged:
+                    # The other projects still work, so the installation stays ready.
+                    checks["projects"] = {
+                        "status": "warning",
+                        "reason": f"{len(damaged)} damaged project(s) taken out of use: "
+                        + ", ".join(damaged[:10])
+                        + (" and more" if len(damaged) > 10 else ""),
+                    }
                 counts = Counter(row[0] for row in versions)
                 migrations["project_versions"] = dict(sorted(counts.items()))
                 migrations["project_expected"] = expected_project_version

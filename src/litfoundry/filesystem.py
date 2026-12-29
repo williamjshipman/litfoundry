@@ -2,12 +2,19 @@
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 logger = logging.getLogger(__name__)
+
+_NETWORK_FILESYSTEMS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "fuse.sshfs"}
+
+# Built-in Windows accounts. Their names are translated, their SIDs are not.
+_SYSTEM_SID = "S-1-5-18"
+_ADMINISTRATORS_SID = "S-1-5-32-544"
 
 
 def validate_contained_path(base_root: Path, requested_path: Path) -> Path:
@@ -108,7 +115,7 @@ def check_network_filesystem(root: Path) -> None:
 
     Rejects:
     - Windows UNC paths (server and share)
-    - Network mounts (Windows DRIVE_REMOTE, Linux nfs/cifs/smb3/sshfs, macOS smbfs/nfs/afpfs)
+    - Network mounts (Windows DRIVE_REMOTE, Linux nfs/nfs4/cifs/smb3/sshfs, macOS smbfs/nfs/afpfs)
 
     Args:
         root: Path to validate
@@ -117,114 +124,86 @@ def check_network_filesystem(root: Path) -> None:
         ValueError: If the path is on a network filesystem
 
     """
-    root_str = str(root)
+    # The data ends up at the target of any link, so check that too.
+    for path in dict.fromkeys((root, root.resolve())):
+        if sys.platform == "win32":
+            _check_windows_drive(path)
+            continue
+        mounts = _read_mounts()
+        fstype = _network_filesystem_type(PurePosixPath(path.as_posix()), mounts)
+        if fstype:
+            raise ValueError(f"Mounted on network filesystem {fstype}: {path}")
 
-    if sys.platform == "win32":
-        # Check for UNC paths
-        if root_str.startswith("\\\\"):
-            raise ValueError(f"UNC paths are not supported: {root}")
 
-        # Check for network drive
-        try:
-            import ctypes
+def _check_windows_drive(path: Path) -> None:
+    """Reject UNC paths and mapped network drives."""
+    if sys.platform != "win32":
+        return
+    if str(path).startswith("\\\\"):
+        raise ValueError(f"UNC paths are not supported: {path}")
+    try:
+        import ctypes
 
-            drive_letter = root_str[0] if len(root_str) > 1 else None
-            if drive_letter:
-                # Get drive type using Windows API
-                ret = ctypes.windll.kernel32.GetDriveTypeW(f"{drive_letter}:\\")
-                # DRIVE_REMOTE = 4
-                if ret == 4:
-                    raise ValueError(f"Network drive {drive_letter}: is not supported: {root}")
-        except (AttributeError, OSError, TypeError):
-            # If we can't check, allow it (may be running on non-Windows)
-            pass
+        drive_letter = str(path)[0] if len(str(path)) > 1 else None
+        if drive_letter:
+            drive_type = ctypes.windll.kernel32.GetDriveTypeW(f"{drive_letter}:\\")
+            if drive_type == 4:  # DRIVE_REMOTE
+                raise ValueError(f"Network drive {drive_letter}: is not supported: {path}")
+    except (AttributeError, OSError, TypeError):
+        # If we can't check, allow it
+        pass
 
-    elif sys.platform == "darwin":
-        # macOS: use statfs() to check filesystem type
-        try:
-            import os
 
-            # Get the stat information
-            _stat_info = os.statvfs(str(root))
+def _read_mounts() -> list[tuple[PurePosixPath, str]]:
+    """List mounted filesystems, or nothing if the system cannot tell."""
+    try:
+        if sys.platform == "darwin":
+            result = subprocess.run(["mount"], capture_output=True, text=True, timeout=5)
+            return _parse_mount_output(result.stdout)
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            return _parse_mountinfo(f.read())
+    except (OSError, subprocess.SubprocessError):
+        return []
 
-            # fstype is extracted from f_fstypename via syscall
-            # Use os.statvfs which returns a statvfs_result
-            # Unfortunately, statvfs doesn't directly expose fstype on all systems
-            # Fall back to mount point detection via /etc/mtab (modern macOS)
-            # or check f_blocks/f_type patterns
 
-            # On macOS, use statfs syscall for filesystem type
-            try:
-                from ctypes import CDLL, POINTER, Structure, c_char_p, c_ulonglong
+def _parse_mountinfo(content: str) -> list[tuple[PurePosixPath, str]]:
+    """Read mount points and types from Linux's /proc/self/mountinfo."""
+    mounts = []
+    for line in content.splitlines():
+        # ID Parent Major:Minor Root MountPoint Options [optional fields] - FsType Source ...
+        fields, separator, filesystem = line.partition(" - ")
+        parts = fields.split()
+        if not separator or len(parts) < 5 or not filesystem.split():
+            continue
+        # Spaces and other special characters are written as octal escapes.
+        mount_point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), parts[4])
+        mounts.append((PurePosixPath(mount_point), filesystem.split()[0]))
+    return mounts
 
-                libc = CDLL(None)
 
-                class StatFS(Structure):
-                    pass
+def _parse_mount_output(content: str) -> list[tuple[PurePosixPath, str]]:
+    """Read mount points and types from the output of mount(8) on macOS."""
+    mounts = []
+    for line in content.splitlines():
+        # device on mount_point (fstype, options)
+        match = re.fullmatch(r".+? on (/.*) \(([^,)]+).*\)", line.strip())
+        if match:
+            mounts.append((PurePosixPath(match[1]), match[2]))
+    return mounts
 
-                # macOS statfs structure (f_fstypename is at offset in the struct)
-                # Use native statfs syscall
-                statfs_func = libc.statfs
-                statfs_func.argtypes = [c_char_p, POINTER(StatFS)]
-                statfs_func.restype = c_ulonglong
 
-                # This approach is complex; instead, check mount entries
-                # macOS modern systems use mount(8) output or /etc/mnttab
-                import subprocess
-
-                result = subprocess.run(["mount"], capture_output=True, text=True, timeout=5)
-
-                for line in result.stdout.split("\n"):
-                    # mount output format: device on mount_point (fstype, options)
-                    if " on " in line:
-                        parts = line.split(" on ")
-                        if len(parts) == 2:
-                            mount_path_and_type = parts[1]
-                            if " (" in mount_path_and_type:
-                                mount_path = mount_path_and_type.split(" (")[0]
-                                fstype_and_opts = mount_path_and_type.split("(")[1].rstrip(")")
-                                fstype = (
-                                    fstype_and_opts.split(",")[0]
-                                    if "," in fstype_and_opts
-                                    else fstype_and_opts
-                                )
-
-                                if str(root).startswith(mount_path):
-                                    if fstype in ["smbfs", "nfs", "afpfs"]:
-                                        raise ValueError(
-                                            f"Mounted on network filesystem {fstype}: {root}"
-                                        )
-            except (ImportError, AttributeError, OSError, subprocess.TimeoutExpired):
-                # Fallback: if ctypes/subprocess not available, try simple mount check
-                pass
-
-        except (OSError, FileNotFoundError):
-            # File doesn't exist or mount command failed, that's fine
-            pass
-
-    else:
-        # Linux and others: check /proc/self/mountinfo
-        try:
-            with open("/proc/self/mountinfo") as f:
-                for line in f:
-                    parts = line.split()
-                    # Format: ID Parent Major:Minor Root MountPoint Options [-] FsType Source
-                    # FsOptions
-                    # The separator '-' marks the boundary between variable-length fields
-                    # Mount point is always at index 4, find separator to locate filesystem type
-                    if len(parts) >= 9 and "-" in parts:
-                        mount_point = parts[4]
-                        sep_idx = parts.index("-")
-                        if sep_idx + 1 < len(parts):
-                            fstype = parts[sep_idx + 1]
-                            if root_str.startswith(mount_point):
-                                if fstype in ["nfs", "cifs", "smb3", "fuse.sshfs"]:
-                                    raise ValueError(
-                                        f"Mounted on network filesystem {fstype}: {root}"
-                                    )
-        except (OSError, FileNotFoundError):
-            # File might not exist on all Linux systems
-            pass
+def _network_filesystem_type(
+    path: PurePosixPath, mounts: list[tuple[PurePosixPath, str]]
+) -> str | None:
+    """Return the type of the mount holding a path if it is a network filesystem."""
+    # The deepest mount wins; of several on one folder, the last hides the others.
+    containing = [
+        (len(mount.parts), i) for i, (mount, _) in enumerate(mounts) if path.is_relative_to(mount)
+    ]
+    if not containing:
+        return None
+    fstype = mounts[max(containing)[1]][1]
+    return fstype if fstype in _NETWORK_FILESYSTEMS else None
 
 
 def apply_permissions(root: Path, service_account: str | None = None) -> None:
@@ -257,17 +236,26 @@ def _apply_windows_permissions(root: Path, service_account: str | None = None) -
         service_account: Optional service account (name or SID) to include in ACL.
 
     """
+    if not root.exists():
+        # icacls /T reports success when there is nothing to change.
+        raise FileNotFoundError(f"Cannot restrict a missing folder: {root}")
     try:
+        import pywintypes
         import win32api
         import win32security
+    except ImportError as e:
+        logger.warning(f"pywin32 is unavailable: {e}. Falling back to icacls.")
+        _apply_windows_permissions_icacls_fallback(root, service_account)
+        return
 
+    try:
         # Define the list of SIDs to add to the ACL
         sids_to_add = []
         sid_names = []
 
         # Get SYSTEM and Administrators SIDs
-        system_sid = win32security.LookupAccountName("", "SYSTEM")[0]
-        admin_sid = win32security.LookupAccountName("", "Administrators")[0]
+        system_sid = win32security.ConvertStringSidToSid(_SYSTEM_SID)
+        admin_sid = win32security.ConvertStringSidToSid(_ADMINISTRATORS_SID)
 
         # Get current user's SID from the current process token
         process_token = win32security.OpenProcessToken(
@@ -295,7 +283,7 @@ def _apply_windows_permissions(root: Path, service_account: str | None = None) -
         # Apply permissions recursively to root and all children
         _apply_windows_dacl_recursive(root, sids_to_add, sid_names)
 
-    except (ImportError, OSError) as e:
+    except (ImportError, OSError, pywintypes.error) as e:
         # Fall back to icacls on Windows
         logger.warning(f"pywin32 DACL setup failed: {e}. Falling back to icacls.")
         _apply_windows_permissions_icacls_fallback(root, service_account)
@@ -423,11 +411,12 @@ def _apply_windows_permissions_icacls_fallback(
         subprocess.run(cmd_user, check=True, capture_output=True)
 
         # Grant to SYSTEM
-        cmd_system = ["icacls", str(root), "/grant", "SYSTEM:(OI)(CI)F", "/T"]
+        cmd_system = ["icacls", str(root), "/grant", f"*{_SYSTEM_SID}:(OI)(CI)F", "/T"]
         subprocess.run(cmd_system, check=True, capture_output=True)
 
         # Grant to Administrators
-        cmd_admin = ["icacls", str(root), "/grant", "Administrators:(OI)(CI)F", "/T"]
+        administrators = f"*{_ADMINISTRATORS_SID}:(OI)(CI)F"
+        cmd_admin = ["icacls", str(root), "/grant", administrators, "/T"]
         subprocess.run(cmd_admin, check=True, capture_output=True)
 
         # If service account provided, grant to it

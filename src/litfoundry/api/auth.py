@@ -15,7 +15,12 @@ from sqlalchemy.orm import Session, scoped_session
 from litfoundry.api.errors import ApiError, get_or_create_request_id
 from litfoundry.api.middleware import mutating_route
 from litfoundry.api.validation import json_object, string_field
-from litfoundry.auth import ActiveDirectoryProvider, LocalProvider, create_user_with_password
+from litfoundry.auth import (
+    ActiveDirectoryProvider,
+    LocalProvider,
+    create_user_with_password,
+    get_password_hasher,
+)
 from litfoundry.auth.bootstrap import (
     delete_bootstrap_token_file,
     is_bootstrap_token_expired,
@@ -536,9 +541,9 @@ def change_password():
         )
 
     db_session = scoped_session(current_app.config["DB_SESSION_FACTORY"])
-    try:
-        # Serialize password changes and session rotation with a catalogue write transaction.
-        db_session.execute(text("BEGIN IMMEDIATE"))
+
+    def current_session() -> tuple[User, AuthSettings]:
+        """Return the account and settings if the caller's session is still valid."""
         user = db_session.get(User, get_jwt_identity())
         settings = db_session.get(AuthSettings, 1)
         claims = get_jwt()
@@ -559,16 +564,28 @@ def change_password():
             is None
         ):
             raise ApiError(code="UNAUTHENTICATED", status=401, message="Invalid session")
+        return user, settings
+
+    try:
+        user, settings = current_session()
         if user.account_type != "local":
             raise ApiError(code="FORBIDDEN", status=403, message="Local password change only")
         new = validate_password(new, settings.password_policy_json)
-        provider = LocalProvider()
-        if provider.verify_credentials(user.username, current, db_session()) is None:
+        if LocalProvider().verify_credentials(user.username, current, db_session()) is None:
             raise ApiError(code="FORBIDDEN", status=403, message="Invalid current password")
-        provider.change_password(user, new, db_session())
+        # Hashing is deliberately slow, so finish it before locking the catalogue.
+        new_hash = get_password_hasher().hash(new)
+        db_session.rollback()
+
+        # Serialize password changes and session rotation with a catalogue write transaction.
+        # Another change in the meantime ended this session, which the second check notices.
+        db_session.execute(text("BEGIN IMMEDIATE"))
+        user, settings = current_session()
+        now = datetime.now(timezone.utc)
+        user.password_hash = new_hash
+        user.updated_at = now
         user.must_change_password = False
         user.session_version += 1
-        now = datetime.now(timezone.utc)
         db_session.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update(
             {"revoked_at": now}, synchronize_session=False
         )

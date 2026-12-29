@@ -290,3 +290,44 @@ def test_initialization_stops_before_secrets_on_icacls_failure(tmp_path):
     assert not (root / ".initialized").exists()
     assert not (root / "catalog.sqlite").exists()
     assert not list((root / "secret_material").iterdir())
+
+
+def test_icacls_grants_do_not_depend_on_the_windows_language(tmp_path):
+    """Account names are translated, e.g. Administratoren; SIDs are not."""
+    with mock.patch("litfoundry.filesystem.subprocess.run") as run:
+        _apply_windows_permissions_icacls_fallback(tmp_path)
+    grants = [call.args[0][3] for call in run.call_args_list[1:]]
+    assert grants[1:] == ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_windows_dacl_does_not_depend_on_the_windows_language(tmp_path, monkeypatch):
+    """Built-in accounts must be found when their English names do not exist."""
+    import pywintypes
+    import win32security
+
+    missing = pywintypes.error(1332, "LookupAccountName", "No mapping was done")
+    monkeypatch.setattr(win32security, "LookupAccountName", mock.Mock(side_effect=missing))
+    _apply_windows_permissions(tmp_path)
+    dacl = win32security.GetFileSecurity(
+        str(tmp_path), win32security.DACL_SECURITY_INFORMATION
+    ).GetSecurityDescriptorDacl()
+    sids = {
+        win32security.ConvertSidToStringSid(dacl.GetAce(index)[2])
+        for index in range(dacl.GetAceCount())
+    }
+    assert {"S-1-5-18", "S-1-5-32-544"} < sids
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_pywin32_errors_use_the_icacls_fallback(tmp_path, monkeypatch):
+    """pywin32 raises its own error type, which is not an OSError."""
+    import pywintypes
+
+    failure = pywintypes.error(5, "SetFileSecurity", "Access is denied")
+    monkeypatch.setattr(
+        "litfoundry.filesystem._apply_windows_dacl_recursive", mock.Mock(side_effect=failure)
+    )
+    with mock.patch("litfoundry.filesystem._apply_windows_permissions_icacls_fallback") as fallback:
+        _apply_windows_permissions(tmp_path)
+    fallback.assert_called_once()

@@ -75,6 +75,17 @@ const SharingTab = defineComponent({
   const selectedNewRole = ref('viewer');
   const selectedNewUserId = ref('');
   const auditRevision = ref(0);
+  const sharingError = ref('');
+  const choiceKey = ref(0);
+
+  const showError = (error) => {
+    sharingError.value = error.requestId
+      ? error.message + ' (Reference: ' + error.requestId + ')' : error.message;
+  };
+
+  // The browser moves a radio button by itself. Rebuild the buttons to show the
+  // saved visibility again.
+  const resetChoice = () => { choiceKey.value++; };
 
   const loadSharing = async () => {
     try {
@@ -83,11 +94,12 @@ const SharingTab = defineComponent({
       acl.value = response.acl || [];
       effectivePerms.value = response.effective_permissions || [];
     } catch (error) {
-      console.error('Failed to load sharing:', error);
+      showError(error);
     }
   };
 
   const updateVisibility = async (newVisibility, confirmed = false) => {
+    sharingError.value = '';
     try {
       if (newVisibility === 'editor' && visibility.value !== 'editor' && !confirmed) {
         showPublicEditWarning.value = true;
@@ -104,7 +116,9 @@ const SharingTab = defineComponent({
       await loadSharing();
       auditRevision.value++;
     } catch (error) {
-      console.error('Failed to update visibility:', error);
+      showPublicEditWarning.value = false;
+      resetChoice();
+      showError(error);
     }
   };
 
@@ -120,12 +134,13 @@ const SharingTab = defineComponent({
       });
       userSearchResults.value = response.items || [];
     } catch (error) {
-      console.error('Failed to search users:', error);
       userSearchResults.value = [];
+      showError(error);
     }
   };
 
   const addACLEntry = async (userId, role) => {
+    sharingError.value = '';
     try {
       const newAcl = acl.value.map(e => ({
         user_id: e.user_id,
@@ -149,11 +164,12 @@ const SharingTab = defineComponent({
       await loadSharing();
       auditRevision.value++;
     } catch (error) {
-      console.error('Failed to add ACL entry:', error);
+      showError(error);
     }
   };
 
   const removeACLEntry = async (userId) => {
+    sharingError.value = '';
     try {
       const newAcl = acl.value
         .filter(e => e.user_id !== userId)
@@ -169,18 +185,19 @@ const SharingTab = defineComponent({
       await loadSharing();
       auditRevision.value++;
     } catch (error) {
-      console.error('Failed to remove ACL entry:', error);
+      showError(error);
     }
   };
 
   onMounted(loadSharing);
 
   return () => h('div', { class: 'sharing-tab' }, [
+    sharingError.value && h('p', { role: 'alert', class: 'text-red-700' }, sharingError.value),
     // Visibility Selector
     h('section', { class: 'card' }, [
       h('h2', 'Visibility'),
       h('p', { class: 'text-muted' }, 'Control who can discover this project'),
-      h('div', { class: 'visibility-options' }, [
+      h('div', { key: choiceKey.value, class: 'visibility-options' }, [
         h('label', [
           h('input', {
             type: 'radio',
@@ -223,6 +240,7 @@ const SharingTab = defineComponent({
           onClick: () => {
             showPublicEditWarning.value = false;
             selectedNewRole.value = '';
+            resetChoice();
           },
         }, 'Cancel'),
         h('button', {
@@ -315,6 +333,73 @@ const SharingTab = defineComponent({
   },
 });
 
+const detailFields = [
+  ['title', 'Title', 'input'],
+  ['description', 'Description', 'textarea'],
+  ['objectives', 'Aims and objectives', 'textarea'],
+  ['research_questions', 'Research questions', 'textarea'],
+];
+
+/** Form that edits the project details of one revision. */
+const EditDetailsForm = defineComponent({
+  name: 'EditDetailsForm',
+  props: ['project', 'apiClient'],
+  emits: ['saved', 'cancel', 'reload'],
+  setup(props, { emit }) {
+    // The revision is part of the edit: text typed over an older version must not
+    // replace a newer one.
+    const { revision } = props.project;
+    const values = ref(Object.fromEntries(
+      detailFields.map(([field]) => [field, props.project[field] || ''])));
+    const error = ref('');
+    const outdated = ref(false);
+    const saving = ref(false);
+
+    const save = async (event) => {
+      event.preventDefault();
+      if (saving.value) return;
+      saving.value = true;
+      error.value = '';
+      try {
+        const body = { title: values.value.title };
+        for (const [field] of detailFields.slice(1)) body[field] = values.value[field] || null;
+        emit('saved', await props.apiClient.patch(
+          '/projects/' + encodeURIComponent(props.project.id), body,
+          { headers: { 'If-Match': 'W/"' + revision + '"' } },
+        ));
+      } catch (err) {
+        outdated.value = err.code === 'CONFLICT' && Boolean(err.details?.current_etag);
+        error.value = outdated.value
+          ? 'This project was changed by someone else while you were editing. Your changes ' +
+            'are not saved. Copy what you want to keep before loading the current version.'
+          : err.requestId ? err.message + ' (Reference: ' + err.requestId + ')' : err.message;
+      } finally {
+        saving.value = false;
+      }
+    };
+
+    return () => h('form', { class: 'edit-details', onSubmit: save }, [
+      error.value && h('p', { role: 'alert', class: 'mb-4 text-red-700' }, error.value),
+      ...detailFields.map(([field, label, element]) => h('div', { key: field, class: 'mb-4' }, [
+        h('label', { for: 'edit-' + field, class: 'block text-sm font-medium' }, label),
+        h(element, {
+          id: 'edit-' + field,
+          value: values.value[field],
+          disabled: saving.value,
+          ...(element === 'textarea' ? { rows: 4 } : { type: 'text', required: true, maxlength: 512 }),
+          class: 'w-full px-4 py-2 border border-gray-300 rounded',
+          onInput: (event) => { values.value[field] = event.target.value; },
+        }),
+      ])),
+      outdated.value
+        ? h('button', { type: 'button', onClick: () => emit('reload') }, 'Discard my changes')
+        : h('button', { type: 'submit', disabled: saving.value },
+          saving.value ? 'Saving...' : 'Save details'),
+      h('button', { type: 'button', disabled: saving.value, onClick: () => emit('cancel') }, 'Cancel'),
+    ]);
+  },
+});
+
 /**
  * Project workspace page
  */
@@ -331,6 +416,7 @@ export const ProjectWorkspacePage = defineComponent({
   const actionPending = ref(false);
   const deleteDialog = ref(false);
   const confirmTitle = ref('');
+  const editing = ref(false);
 
   // Load project details
   const loadProject = async () => {
@@ -362,7 +448,21 @@ export const ProjectWorkspacePage = defineComponent({
       return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
     }
 
+    if (editing.value) {
+      return h(EditDetailsForm, {
+        project: project.value,
+        apiClient,
+        onSaved: (saved) => { project.value = saved; editing.value = false; },
+        onCancel: () => { editing.value = false; },
+        onReload: () => { editing.value = false; loadProject(); },
+      });
+    }
+
+    const canEdit = project.value.state_code === 'ready' &&
+      ['editor', 'owner', 'admin'].includes(project.value.access_level);
+
     return h('div', { class: 'project-overview' }, [
+      canEdit && h('button', { type: 'button', onClick: () => { editing.value = true; } }, 'Edit details'),
       h('div', { class: 'mb-8' }, [
         h('h2', { class: 'text-2xl font-bold text-gray-900 mb-4' }, project.value.title),
         project.value.description && h('p', { class: 'text-gray-600 mb-4' }, project.value.description),

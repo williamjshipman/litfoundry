@@ -5,7 +5,7 @@
  * - Same-origin requests only
  * - Automatic CSRF header attachment
  * - Typed error handling
- * - Session refresh on 401 (one retry)
+ * - Session refresh on 401 (one retry), one tab at a time
  * - Request tracking
  */
 
@@ -68,6 +68,29 @@ export class ApiClient {
   }
 
   /**
+   * Renew the session, once for all requests and tabs that need it.
+   *
+   * Tabs share the refresh cookie, and the server treats a second use of the same
+   * token as theft. The lock makes tabs take turns, so that each sends the newest
+   * token. Browsers only offer it to secure pages (HTTPS or localhost).
+   */
+  refreshSession() {
+    if (!this.refreshRequest) {
+      const staleToken = this.getCSRFToken(true);
+      const refresh = async () => {
+        // Another tab may have renewed the session while this one waited.
+        if (staleToken && this.getCSRFToken(true) !== staleToken) return;
+        await this.instance.post('/auth/refresh', {}, { _skipAuthRefresh: true });
+      };
+      this.refreshRequest = (navigator.locks
+        ? navigator.locks.request('litfoundry-session-refresh', refresh)
+        : refresh()
+      ).finally(() => { this.refreshRequest = null; });
+    }
+    return this.refreshRequest;
+  }
+
+  /**
    * Setup Axios interceptors
    */
   setupInterceptors() {
@@ -116,14 +139,7 @@ export class ApiClient {
 
           config._retried = true;
           try {
-            // Coalesce concurrent 401s. A failing refresh must never recursively
-            // attempt to refresh itself.
-            if (!this.refreshRequest) {
-              this.refreshRequest = this.instance
-                .post('/auth/refresh', {}, { _skipAuthRefresh: true })
-                .finally(() => { this.refreshRequest = null; });
-            }
-            await this.refreshRequest;
+            await this.refreshSession();
           } catch (refreshError) {
             this.redirectToSignIn();
             throw this.parseError(refreshError);

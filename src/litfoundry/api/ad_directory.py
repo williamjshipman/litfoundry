@@ -14,9 +14,11 @@ from litfoundry.api.validation import integer_field, json_object, string_field, 
 from litfoundry.auth.ad_provider import ActiveDirectoryProvider
 from litfoundry.catalog import DirectoryConfig, DirectoryIdentityBinding, RefreshToken, User
 from litfoundry.directory import (
+    DirectoryAmbiguousError,
     DirectoryBindError,
     DirectoryClient,
     DirectoryConnectionError,
+    DirectoryEntryNotFoundError,
     DirectorySearchError,
 )
 from litfoundry.secrets import decrypt_secret, encrypt_secret
@@ -474,8 +476,20 @@ def resolve_ad_user():
                 }
             ), 200
 
-        except (DirectoryConnectionError, DirectorySearchError, DirectoryBindError) as e:
-            return jsonify({"success": False, "error": str(e)}), 400
+        except DirectoryAmbiguousError as exc:
+            raise ApiError(
+                "AD_IDENTITY_AMBIGUOUS", 409, "More than one directory account matches"
+            ) from exc
+        except DirectoryEntryNotFoundError as exc:
+            raise ApiError("NOT_FOUND", 404, "No matching directory account") from exc
+        except DirectoryConnectionError as exc:
+            # LDAP messages can name internal hosts, so they only go to the log.
+            current_app.logger.warning(f"Could not resolve a directory user: {exc}")
+            raise ApiError(
+                "DIRECTORY_UNAVAILABLE",
+                503,
+                "The directory could not complete the lookup. Test the connection for details.",
+            ) from exc
 
     except ApiError:
         raise
