@@ -470,13 +470,18 @@ def get_project(project_id: str):
         user_id = get_jwt_identity()
         log_admin_project_access(user_id, project_id)
         return _project_details(
-            db_session, project, user_id, dict(zip(_TEXT_FIELDS, row[:3])), row[3]
+            db_session,
+            project,
+            user_id,
+            dict(zip(_TEXT_FIELDS, row[:3])),
+            row[3],
+            request.project_decision.level,  # type: ignore[attr-defined]
         )
     finally:
         db_session.remove()
 
 
-def _project_details(db_session, project, user_id, metadata, revision):
+def _project_details(db_session, project, user_id, metadata, revision, access_level):
     """Build the response that describes one project, with its revision as the ETag."""
     role = (
         db_session.query(ProjectACL.role).filter_by(user_id=user_id, project_id=project.id).scalar()
@@ -486,7 +491,7 @@ def _project_details(db_session, project, user_id, metadata, revision):
             **_project_summary(project, project.owner.username, user_id, role),
             **metadata,
             "revision": revision,
-            "access_level": request.project_decision.level.value,  # type: ignore[attr-defined]
+            "access_level": access_level.value,
         }
     )
     response.headers["ETag"] = create_etag(revision)
@@ -539,9 +544,12 @@ def _save_project_details(conn, db_session, project_id, user_id, changes):
     db_session.expire_all()
     project = db_session.get(ProjectDirectory, project_id)
     user = db_session.get(User, user_id)
-    if not user or not authorize(user, project_id, db_session()).allows_action(AccessLevel.EDITOR):
+    access = authorize(user, project_id, db_session()) if user else None
+    if access is None or not access.allows_action(AccessLevel.EDITOR):
         raise ApiError(code="FORBIDDEN", status=403, message="Requires editor access or higher")
-    if project.state_code != "ready":
+    # A failed migration leaves a project ready, with only its version out of date.
+    outdated = project.project_schema_version != get_latest_project_schema_version()
+    if project.state_code != "ready" or outdated:
         detail = "PROJECT_ARCHIVED" if project.state_code == "archived" else "PROJECT_UNAVAILABLE"
         raise ApiError("CONFLICT", 409, "Project unavailable for changes", {"detail": detail})
 
@@ -565,25 +573,31 @@ def _save_project_details(conn, db_session, project_id, user_id, changes):
     new = {**old, **changes}
     if new == old and new["title"] == project.title:
         return _project_details(
-            db_session, project, user_id, {field: old[field] for field in _TEXT_FIELDS}, revision
+            db_session,
+            project,
+            user_id,
+            {field: old[field] for field in _TEXT_FIELDS},
+            revision,
+            access.level,
         )
 
-    def store(values, next_revision, updated_at):
+    def store(values, current_revision, updated_at):
         conn.execute(
             "UPDATE project_info SET title = ?, description = ?, objectives = ?, "
-            "research_questions = ?, revision = ?, updated_at = ? WHERE id = ?",
+            "research_questions = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ?",
             (
                 values["title"],
                 *(values[field] for field in _TEXT_FIELDS),
-                next_revision,
+                current_revision + 1,
                 updated_at,
                 project_id,
+                current_revision,
             ),
         )
 
     now = datetime.now(timezone.utc)
-    revision += 1
     store(new, revision, now.strftime("%Y-%m-%d %H:%M:%S.%f"))
+    revision += 1
     fields = sorted(field for field in changes if new[field] != old[field])
     project.title = new["title"]
     project.updated_at = now
@@ -592,15 +606,26 @@ def _save_project_details(conn, db_session, project_id, user_id, changes):
     )
     db_session.flush()
     response = _project_details(
-        db_session, project, user_id, {field: new[field] for field in _TEXT_FIELDS}, revision
+        db_session,
+        project,
+        user_id,
+        {field: new[field] for field in _TEXT_FIELDS},
+        revision,
+        access.level,
     )
     conn.execute("COMMIT")
     try:
         db_session.commit()
     except BaseException:
-        # Restore the details under a newer revision, because someone may already
-        # have read the one that is being withdrawn.
-        store(old, revision + 1, old["updated_at"])
+        try:
+            # Another editor may hold the project database and wait for the catalogue.
+            db_session.rollback()
+            # Restore the details under a newer revision, because someone may already
+            # have read the one that is being withdrawn. If someone has even replaced
+            # it, their change stays.
+            store(old, revision, old["updated_at"])
+        except (sqlite3.Error, SQLAlchemyError):
+            current_app.logger.exception("Could not undo the edit of project %s", project_id)
         raise
     return response
 

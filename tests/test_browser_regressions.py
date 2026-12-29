@@ -213,8 +213,11 @@ def test_sharing_failure_is_shown_and_the_choice_reset(app, accounts, sign_in, b
     page.locator(".warning-dialog").get_by_role("button", name="Cancel").click()
     expect(private).to_be_checked()
     page.get_by_placeholder("Search for user...").fill("read")
-    page.locator(".search-results select").select_option("viewer")
-    expect(page.locator(".sharing-tab").get_by_role("alert")).to_contain_text("archived")
+    access = page.locator(".search-results select")
+    for _attempt in range(2):
+        access.select_option("viewer")
+        expect(page.locator(".sharing-tab").get_by_role("alert")).to_contain_text("archived")
+        expect(access).to_have_value("")
 
 
 def test_edit_project_details(app, accounts, sign_in, browser_url):
@@ -241,8 +244,36 @@ def test_edit_project_details(app, accounts, sign_in, browser_url):
     expect(page.get_by_role("alert")).to_contain_text("changed by someone else")
     expect(page.get_by_label("Title")).to_have_value("Mine")
     assert owner.get(url).json["title"] == "Theirs"
+    sent = []
+    page.on("request", lambda r: sent.append(r.url) if r.method == "PATCH" else None)
+    page.get_by_label("Title").press("Enter")  # submits although there is no save button
+    page.wait_for_timeout(200)
+    assert sent == []
     page.get_by_role("button", name="Discard my changes").click()
     expect(page.get_by_role("heading", name="Theirs")).to_be_visible()
+
+
+def test_leaving_the_overview_closes_the_edit_form(app, accounts, sign_in, browser_url):
+    """A form must not reappear, least of all for a project archived meanwhile."""
+    owner, owner_headers = _signed_in(app, "owner")
+    project_id = _create(owner, owner_headers)
+    page = sign_in("owner", PASSWORD)
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.goto(f"{browser_url}/projects/{project_id}")
+    page.get_by_role("button", name="Edit details").click()
+    page.get_by_label("Title").fill("Unsaved")
+    page.get_by_role("button", name="Overview").click()  # already there
+    expect(page.get_by_label("Title")).to_have_value("Unsaved")
+    page.get_by_role("button", name="Sharing", exact=True).click()
+    page.get_by_role("button", name="Overview").click()
+    expect(page.get_by_role("heading", name="Audited project")).to_be_visible()
+    page.get_by_role("button", name="Edit details").click()
+    page.get_by_role("button", name="History & Settings").click()
+    page.get_by_role("button", name="Archive Project", exact=True).click()
+    expect(page.get_by_role("button", name="Unarchive Project")).to_be_visible()
+    page.get_by_role("button", name="Overview").click()
+    expect(page.get_by_role("heading", name="Audited project")).to_be_visible()
+    expect(page.get_by_role("button", name="Edit details")).to_have_count(0)
 
 
 def test_viewers_and_archived_projects_have_no_edit_button(app, accounts, sign_in, browser_url):

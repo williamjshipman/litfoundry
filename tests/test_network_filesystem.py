@@ -59,6 +59,20 @@ class TestWindowsNetworkDetection:
                 check_network_filesystem(root)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_a_relative_name_is_not_a_drive_letter(tmp_path, monkeypatch):
+    """The folder zdata has nothing to do with a network drive Z:."""
+    monkeypatch.chdir(tmp_path)
+    drive_types = {"Z:\\": 4}
+    with mock.patch(
+        "ctypes.windll.kernel32.GetDriveTypeW",
+        side_effect=lambda drive: drive_types.get(drive.upper(), 3),
+    ):
+        check_network_filesystem(Path("zdata"))
+        with pytest.raises(ValueError, match="Network drive"):
+            check_network_filesystem(Path("Z:\\data"))
+
+
 class TestLinuxNetworkDetection:
     """Linux network filesystem detection tests."""
 

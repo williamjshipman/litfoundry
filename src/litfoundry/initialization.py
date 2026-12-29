@@ -106,6 +106,8 @@ def _issue_bootstrap_token(root: Path, catalog_path: Path) -> None:
         with Session(engine) as session:
             if session.query(User).filter_by(role="admin").first() is not None:
                 return
+            # Setup accepts one token, so an interrupted run's must not remain.
+            session.query(BootstrapToken).filter_by(consumed_at=None).delete()
             token = bootstrap.generate_bootstrap_token()
             session.add(
                 BootstrapToken(

@@ -66,6 +66,7 @@ const SharingTab = defineComponent({
   name: 'SharingTab',
   props: ['projectId', 'apiClient'],
   setup({ projectId, apiClient }) {
+  const sharingPath = '/api/v1/projects/' + encodeURIComponent(projectId) + '/sharing';
   const visibility = ref('none');
   const acl = ref([]);
   const effectivePerms = ref([]);
@@ -89,7 +90,7 @@ const SharingTab = defineComponent({
 
   const loadSharing = async () => {
     try {
-      const response = await apiClient.get(`/api/v1/projects/${projectId}/sharing`);
+      const response = await apiClient.get(sharingPath);
       visibility.value = response.visibility;
       acl.value = response.acl || [];
       effectivePerms.value = response.effective_permissions || [];
@@ -107,7 +108,7 @@ const SharingTab = defineComponent({
         return;
       }
       
-      await apiClient.put(`/api/v1/projects/${projectId}/sharing`, {
+      await apiClient.put(sharingPath, {
         visibility: newVisibility,
         public_edit_confirmation: confirmed || visibility.value === 'editor',
       });
@@ -155,7 +156,7 @@ const SharingTab = defineComponent({
         newAcl.push({ user_id: userId, role });
       }
 
-      await apiClient.put(`/api/v1/projects/${projectId}/sharing`, {
+      await apiClient.put(sharingPath, {
         acl: newAcl,
       });
       
@@ -178,7 +179,7 @@ const SharingTab = defineComponent({
           role: e.role,
         }));
 
-      await apiClient.put(`/api/v1/projects/${projectId}/sharing`, {
+      await apiClient.put(sharingPath, {
         acl: newAcl,
       });
       
@@ -357,7 +358,7 @@ const EditDetailsForm = defineComponent({
 
     const save = async (event) => {
       event.preventDefault();
-      if (saving.value) return;
+      if (saving.value || outdated.value) return;
       saving.value = true;
       error.value = '';
       try {
@@ -448,7 +449,10 @@ export const ProjectWorkspacePage = defineComponent({
       return h('div', { class: 'p-4 text-gray-600' }, 'No project data');
     }
 
-    if (editing.value) {
+    const canEdit = project.value.state_code === 'ready' &&
+      ['editor', 'owner', 'admin'].includes(project.value.access_level);
+
+    if (canEdit && editing.value) {
       return h(EditDetailsForm, {
         project: project.value,
         apiClient,
@@ -457,9 +461,6 @@ export const ProjectWorkspacePage = defineComponent({
         onReload: () => { editing.value = false; loadProject(); },
       });
     }
-
-    const canEdit = project.value.state_code === 'ready' &&
-      ['editor', 'owner', 'admin'].includes(project.value.access_level);
 
     return h('div', { class: 'project-overview' }, [
       canEdit && h('button', { type: 'button', onClick: () => { editing.value = true; } }, 'Edit details'),
@@ -582,20 +583,26 @@ export const ProjectWorkspacePage = defineComponent({
     }
   };
 
+  const showTab = (tab) => {
+    if (tab === currentTab.value) return;
+    currentTab.value = tab;
+    editing.value = false;
+  };
+
   return () => h('div', { class: 'project-workspace' }, [
     // Tab Navigation
     h('nav', { class: 'tabs' }, [
       h('button', {
         class: currentTab.value === 'overview' ? 'tab-active' : '',
-        onClick: () => currentTab.value = 'overview',
+        onClick: () => showTab('overview'),
       }, 'Overview'),
       h('button', {
         class: currentTab.value === 'sharing' ? 'tab-active' : '',
-        onClick: () => currentTab.value = 'sharing',
+        onClick: () => showTab('sharing'),
       }, 'Sharing'),
       h('button', {
         class: currentTab.value === 'history' ? 'tab-active' : '',
-        onClick: () => currentTab.value = 'history',
+        onClick: () => showTab('history'),
       }, 'History & Settings'),
     ]),
 

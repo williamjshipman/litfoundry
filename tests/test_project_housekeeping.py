@@ -1,6 +1,7 @@
 """Reconciliation after crashes and permanent removal of trashed projects."""
 
 import json
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -116,6 +117,14 @@ def test_orphan_folder_never_overwrites_or_nests_in_trash(root):
     assert [path.name for path in (root / "trash" / name).iterdir()] == ["note.txt"]
 
 
+def test_reconcile_reports_a_missing_projects_folder(root):
+    """A restored copy may lack empty folders, and a disk may be disconnected."""
+    (root / "projects").rmdir()
+    output = reconcile(root)
+    assert "projects folder is missing" in output
+    assert "No issues found" not in output
+
+
 def test_reconcile_waits_for_running_writes(app, root, project, monkeypatch):
     """A creation in progress looks exactly like a crashed one."""
     monkeypatch.setattr("litfoundry.project_housekeeping.DRAIN_TIMEOUT_SECONDS", 0.2)
@@ -155,8 +164,6 @@ def test_purge_removes_only_expired_projects(app, root, project, trashed, db_ses
 
 def test_purge_finishes_after_a_crash(app, root, trashed, db_session, monkeypatch):
     """A half-deleted folder has no manifest left to check."""
-    import shutil
-
     project_id = trashed()
     real = shutil.rmtree
 
@@ -171,6 +178,24 @@ def test_purge_finishes_after_a_crash(app, root, trashed, db_session, monkeypatc
     monkeypatch.setattr("litfoundry.project_housekeeping.shutil.rmtree", real)
     assert purge_trash(coordinator, root, timedelta(days=30), later(31)) == 1
     assert list((root / "trash").iterdir()) == []
+    assert db_session.query(AuditEvent).filter_by(action="project_purged").count() == 1
+
+
+def test_overlapping_purges_record_one_removal(app, root, trashed, db_session, monkeypatch):
+    """Two workers can purge at once if the clock is corrected."""
+    trashed()
+    coordinator = app.config["write_coordinator"]
+    purge = (coordinator, root, timedelta(days=30), later(31))
+    real, counts = shutil.rmtree, []
+
+    def overlap(path, *args, **kwargs):
+        real(path, *args, **kwargs)
+        monkeypatch.setattr("litfoundry.project_housekeeping.shutil.rmtree", real)
+        counts.append(purge_trash(*purge))
+
+    monkeypatch.setattr("litfoundry.project_housekeeping.shutil.rmtree", overlap)
+    counts.append(purge_trash(*purge))
+    assert counts == [1, 0]
     assert db_session.query(AuditEvent).filter_by(action="project_purged").count() == 1
 
 

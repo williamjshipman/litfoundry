@@ -10,7 +10,8 @@ import pytest
 from sqlalchemy.orm import Session
 
 from litfoundry.auth import create_user_with_password
-from litfoundry.catalog import create_catalog_engine, run_alembic_upgrade
+from litfoundry.auth.bootstrap import verify_bootstrap_token
+from litfoundry.catalog import BootstrapToken, create_catalog_engine, run_alembic_upgrade
 from litfoundry.initialization import initialize_data_root, reinitialize_data_root
 from litfoundry.schema_gates import check_catalogue_schema_on_startup
 from litfoundry.status import get_catalogue_schema_version
@@ -170,6 +171,18 @@ class TestInterruptedInitialization:
         assert not (tmp_path / ".initialized").exists()
         initialize_data_root(tmp_path)
         assert (tmp_path / "bootstrap-token.txt").exists()
+
+    def test_only_the_newest_token_is_valid(self, tmp_path):
+        """Setup checks a single token, which must be the one shown last."""
+        initialize_data_root(tmp_path)
+        (tmp_path / ".initialized").unlink()  # stopped just before finishing
+        initialize_data_root(tmp_path)
+        token = (tmp_path / "bootstrap-token.txt").read_text(encoding="utf-8").strip()
+        engine = create_catalog_engine(tmp_path / "catalog.sqlite")
+        with Session(engine) as session:
+            stored = session.query(BootstrapToken).filter_by(consumed_at=None).all()
+            assert [verify_bootstrap_token(token, row.token_hash) for row in stored] == [True]
+        engine.dispose()
 
     def test_an_existing_admin_gets_no_new_token(self, tmp_path):
         """A setup token would let someone else claim the installation."""

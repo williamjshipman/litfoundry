@@ -362,6 +362,9 @@ def test_two_workers_never_share_a_log_file(tmp_path):
         assert first.file_name != second.file_name
     finally:
         first.release()
+    # Removing the lock file would let two later workers lock different files
+    # with the same name, because POSIX can delete a file that is in use.
+    assert (tmp_path / "logs" / f".{Path(first.file_name).stem}.lock").exists()
     third = claim_worker_log(tmp_path)
     assert third.file_name == first.file_name  # names are reused, so total size stays bounded
     second.release()

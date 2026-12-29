@@ -12,6 +12,7 @@ from sqlalchemy import text
 from litfoundry.cli import main
 from litfoundry.jobs import JobQueue, JobStatus
 from litfoundry.jobs.write import WriteCoordinator
+from litfoundry.process_lock import ProcessLock
 from tests.conftest import create_test_project
 
 # Registers a writer in a real process, then dies without any cleanup.
@@ -161,6 +162,61 @@ def test_recover_requires_offline_confirmation_and_clears_unowned_state(app):
     assert not (root / ".migration-lock").exists()
     with coordinator.write_unit():
         pass
+    result = CliRunner().invoke(main, ["migrate", "--data-root", str(root)])
+    assert result.exit_code == 0, result.output
+
+
+def test_recover_releases_the_leases_of_any_crashed_maintenance(app):
+    """A crashed reconcile leaves no migration marker, only its leases."""
+    coordinator = WriteCoordinator(_engine(app))
+    lease = coordinator.acquire_system_lease("maintenance", "crashed-reconcile", 3600)
+    barrier = coordinator.acquire_system_lease("write-barrier", "crashed-reconcile", 3600)
+    coordinator.raise_barrier("crashed-reconcile", barrier)
+    assert coordinator.freeze_barrier("crashed-reconcile", barrier)
+    root = str(app.config["DATA_ROOT"])
+    result = CliRunner().invoke(main, ["recover", "--offline", "--data-root", root])
+    assert result.exit_code == 0, result.output
+    with coordinator.write_unit():
+        pass
+    assert coordinator.acquire_system_lease("maintenance", "next") > lease
+
+
+def test_dead_writer_of_a_requeued_job_does_not_block_edits(app, admin_user_local):
+    """An edit must not wait for a worker to clean up after a crash."""
+    engine = _engine(app)
+    project_id = create_test_project(engine, admin_user_local.id)
+    JobQueue(engine).enqueue(
+        "test", admin_user_local.id, project_id, scope_json=json.dumps({"scope": "project"})
+    )
+    _crash(app, project_id)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE jobs SET status='queued', lease_owner=NULL"))
+    with WriteCoordinator(engine).write_unit(project_id=project_id):
+        pass
+    assert _writers(engine) == 0
+
+
+def test_migrate_stops_if_its_marker_is_locked(app, monkeypatch):
+    """Without the lock, recovery would take a running migration for a crashed one."""
+    root = app.config["DATA_ROOT"]
+    monkeypatch.setattr("litfoundry.cli.ProcessLock.acquire", lambda _self, **_kwargs: False)
+    result = CliRunner().invoke(main, ["migrate", "--data-root", str(root)])
+    assert result.exit_code == 1
+    assert "Migrating" not in result.output
+    assert not (root / ".migration-lock").exists()
+
+
+def test_migrate_succeeds_if_recovery_already_removed_the_marker(app, monkeypatch):
+    """Recovery may take the marker as soon as the migration unlocks it."""
+    root = app.config["DATA_ROOT"]
+    release = ProcessLock.release
+
+    def recovered(lock, **kwargs):
+        release(lock, **kwargs)
+        if lock.path.name == ".migration-lock":
+            lock.path.unlink()
+
+    monkeypatch.setattr(ProcessLock, "release", recovered)
     result = CliRunner().invoke(main, ["migrate", "--data-root", str(root)])
     assert result.exit_code == 0, result.output
 

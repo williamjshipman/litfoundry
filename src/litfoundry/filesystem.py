@@ -144,11 +144,11 @@ def _check_windows_drive(path: Path) -> None:
     try:
         import ctypes
 
-        drive_letter = str(path)[0] if len(str(path)) > 1 else None
-        if drive_letter:
-            drive_type = ctypes.windll.kernel32.GetDriveTypeW(f"{drive_letter}:\\")
+        # Empty for a relative path, whose resolved form is checked as well.
+        if path.drive:
+            drive_type = ctypes.windll.kernel32.GetDriveTypeW(f"{path.drive}\\")
             if drive_type == 4:  # DRIVE_REMOTE
-                raise ValueError(f"Network drive {drive_letter}: is not supported: {path}")
+                raise ValueError(f"Network drive {path.drive} is not supported: {path}")
     except (AttributeError, OSError, TypeError):
         # If we can't check, allow it
         pass
@@ -382,8 +382,8 @@ def _apply_windows_permissions_icacls_fallback(
 ) -> None:
     """Apply Windows permissions using icacls CLI tool.
 
-    Fallback method when pywin32 is unavailable. Uses subprocess to call
-    icacls with /inheritance:r (remove inherited ACEs) and /T (recursive).
+    Fallback method when pywin32 is unavailable. Restricts the root and makes
+    everything inside inherit from it.
 
     Args:
         root: Path to protect
@@ -391,33 +391,21 @@ def _apply_windows_permissions_icacls_fallback(
 
     """
     try:
-        # Build icacls command
-        # First, disable inheritance and remove inherited ACEs.
-        # Then, grant permissions to required accounts
+        # Drop access granted on the folder itself, which the next step would keep.
+        subprocess.run(["icacls", str(root), "/reset"], check=True, capture_output=True)
 
-        # Clear and set permissions recursively
-        cmd_clear = ["icacls", str(root), "/inheritance:r", "/T"]
-        subprocess.run(cmd_clear, check=True, capture_output=True)
-        logger.debug(f"Cleared inheritance for {root}")
-
-        # Grant permissions to current user
-        cmd_user = [
+        # Replace the inherited access in one step: without administrator rights,
+        # removing it first would lock this user out of the folder.
+        cmd_protect = [
             "icacls",
             str(root),
-            "/grant",
+            "/inheritance:r",
+            "/grant:r",
             f"{os.environ.get('USERNAME', 'CurrentUser')}:(OI)(CI)F",
-            "/T",
+            f"*{_SYSTEM_SID}:(OI)(CI)F",
+            f"*{_ADMINISTRATORS_SID}:(OI)(CI)F",
         ]
-        subprocess.run(cmd_user, check=True, capture_output=True)
-
-        # Grant to SYSTEM
-        cmd_system = ["icacls", str(root), "/grant", f"*{_SYSTEM_SID}:(OI)(CI)F", "/T"]
-        subprocess.run(cmd_system, check=True, capture_output=True)
-
-        # Grant to Administrators
-        administrators = f"*{_ADMINISTRATORS_SID}:(OI)(CI)F"
-        cmd_admin = ["icacls", str(root), "/grant", administrators, "/T"]
-        subprocess.run(cmd_admin, check=True, capture_output=True)
+        subprocess.run(cmd_protect, check=True, capture_output=True)
 
         # If service account provided, grant to it
         if service_account:
@@ -427,7 +415,6 @@ def _apply_windows_permissions_icacls_fallback(
                     str(root),
                     "/grant",
                     f"{service_account}:(OI)(CI)F",
-                    "/T",
                 ]
                 subprocess.run(cmd_service, check=True, capture_output=True)
                 logger.debug(f"Granted permissions to service account {service_account}")
@@ -435,6 +422,17 @@ def _apply_windows_permissions_icacls_fallback(
                 logger.warning(
                     f"Could not grant permissions to service account {service_account}: {e}"
                 )
+
+        # Contents get exactly the root's access. One by one, because a recursive
+        # /reset follows links and changes folders elsewhere.
+        for folder, folder_names, file_names in os.walk(root):
+            for name in [*folder_names, *file_names]:
+                item = Path(folder) / name
+                if item.is_symlink() or item.is_junction():
+                    if name in folder_names:
+                        folder_names.remove(name)
+                    continue
+                subprocess.run(["icacls", str(item), "/reset"], check=True, capture_output=True)
 
         logger.debug(f"Applied permissions via icacls to {root} and children")
 

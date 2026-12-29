@@ -5,15 +5,18 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from litfoundry.auth.authorization import AccessLevel, AccessRule, AuthorizationDecision
 from litfoundry.catalog.models import AuditEvent, ProjectDirectory
 from litfoundry.jobs.housekeeping import Housekeeper
 from litfoundry.jobs.queue import JobQueue
+from litfoundry.project_health import check_projects
 from litfoundry.status import check_status
 from tests.test_ad_directory_api import headers
 from tests.test_project_review_regressions import _signed_in
@@ -154,20 +157,46 @@ def test_edit_of_an_archived_project_is_refused(project):
     assert project.get().json["title"] == "Original"
 
 
-def test_edit_during_a_project_wide_job_is_refused(app, project, accounts):
-    """Such a job has the project to itself."""
+def test_edit_of_an_unmigrated_project_is_refused(project, db_session):
+    """A project whose migration failed stays ready, but its database is outdated."""
+    entry = db_session.get(ProjectDirectory, project.id)
+    entry.project_schema_version -= 1
+    db_session.commit()
+    response = project.patch({"title": "New"})
+    assert (response.status_code, response.json["code"]) == (409, "CONFLICT")
+    assert response.json["details"] == {"detail": "PROJECT_UNAVAILABLE"}
+    with closing(sqlite3.connect(project.database)) as conn:
+        assert conn.execute("SELECT title, revision FROM project_info").fetchone() == (
+            "Original",
+            1,
+        )
+
+
+def test_edit_reports_the_access_level_it_was_saved_with(project, monkeypatch):
+    """Access can change between admission and the check made under the lock."""
+    editor = AuthorizationDecision(AccessLevel.EDITOR, AccessRule.EXPLICIT_GRANT)
+    monkeypatch.setattr("litfoundry.api.projects.authorize", lambda *_args: editor)
+    response = project.patch({"title": "New"})
+    assert (response.status_code, response.json["access_level"]) == (200, "editor")
+
+
+@pytest.mark.parametrize("scope, status", [("project", 409), ("records", 200)])
+def test_edit_while_a_job_writes(app, project, accounts, scope, status):
+    """Only a project-wide job has the project to itself; project details are no record."""
     engine = app.config["DB_SESSION_FACTORY"].session_factory.kw["bind"]
     queue = JobQueue(engine, "test-worker")
     queue.enqueue(
         user_id=accounts["owner"],
         project_id=project.id,
         job_type="test_job",
-        scope_json='{"scope": "project"}',
+        scope_json=json.dumps({"scope": scope, "work_ids": ["w"]}),
     )
     assert queue.claim() is not None
     response = project.patch({"title": "New"})
-    assert (response.status_code, response.json["code"]) == (409, "PROJECT_BUSY")
-    assert project.get().json["revision"] == 1
+    assert response.status_code == status
+    if status == 409:
+        assert response.json["code"] == "PROJECT_BUSY"
+        assert project.get().json["revision"] == 1
 
 
 def test_failed_catalogue_write_undoes_the_edit(project, db_session):
@@ -202,6 +231,34 @@ def test_failed_catalogue_commit_undoes_the_edit(app, project, monkeypatch):
     assert {key: body[key] for key in DETAILS} == DETAILS
     assert body["revision"] == 3  # Not 1 or 2, which someone may already have read
     assert project.patch({"title": "Next"}, body["revision"]).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "meanwhile, title",
+    [
+        ("UPDATE project_info SET title = 'Theirs', revision = 3", "Theirs"),
+        ("ALTER TABLE project_info RENAME TO moved", "New"),
+    ],
+)
+def test_undoing_an_edit_spares_later_changes_and_reports_the_cause(
+    project, monkeypatch, meanwhile, title
+):
+    """The project database is unlocked while the catalogue is being saved."""
+    real = Session.commit
+
+    def fail(session):
+        if any(isinstance(item, ProjectDirectory) for item in session.identity_map.values()):
+            with closing(sqlite3.connect(project.database)) as conn, conn:
+                conn.execute(meanwhile)
+            raise OperationalError("COMMIT", {}, sqlite3.OperationalError("disk is full"))
+        real(session)
+
+    monkeypatch.setattr(Session, "commit", fail)
+    assert project.patch({"title": "New"}).status_code == 500
+    monkeypatch.undo()
+    with closing(sqlite3.connect(project.database)) as conn:
+        table = "moved" if "moved" in meanwhile else "project_info"
+        assert conn.execute(f"SELECT title FROM {table}").fetchone() == (title,)
 
 
 # --- Damage ---------------------------------------------------------------------------
@@ -259,6 +316,43 @@ def test_housekeeping_checks_projects_daily(app, project, db_session):
     assert state(db_session, healthy) == "ready"
     housekeeper.run_due(now + timedelta(hours=50))
     assert len(events(db_session, "project_damaged")) == 1
+
+
+def test_housekeeping_interrupted_by_maintenance_runs_again(app, project, db_session, monkeypatch):
+    """Maintenance must postpone the daily check, not skip it for a day."""
+    monkeypatch.setattr("litfoundry.jobs.write.BARRIER_WAIT_TIMEOUT_SECONDS", 0.1)
+    coordinator = app.config["write_coordinator"]
+    housekeeper = Housekeeper(coordinator.catalog_engine, project.root)
+    leases = []
+
+    def maintenance_starts(*args):
+        if not leases:
+            leases.append(coordinator.acquire_system_lease("write-barrier", "migration"))
+            coordinator.raise_barrier("migration", leases[0])
+            assert coordinator.freeze_barrier("migration", leases[0])
+        return check_projects(*args)
+
+    monkeypatch.setattr("litfoundry.jobs.housekeeping.check_projects", maintenance_starts)
+    project.damage()
+    now = datetime.now(timezone.utc)
+    for seconds in (0, 30):
+        housekeeper.run_due(now + timedelta(seconds=seconds))
+        assert state(db_session, project) == "ready"
+    coordinator.release_system_lease("write-barrier", leases[0])
+    housekeeper.run_due(now + timedelta(seconds=60))
+    assert state(db_session, project) == "error"
+
+
+def test_a_failing_task_does_not_stop_the_others(app, project, db_session, monkeypatch):
+    """An unreachable directory must not hide damaged projects."""
+    engine = app.config["write_coordinator"].catalog_engine
+    monkeypatch.setattr(Housekeeper, "_revalidation_interval", lambda _self: timedelta(minutes=1))
+    monkeypatch.setattr(
+        "litfoundry.jobs.housekeeping.run_ad_revalidation", Mock(side_effect=OSError("synthetic"))
+    )
+    project.damage()
+    Housekeeper(engine, project.root).run_due(datetime.now(timezone.utc))
+    assert state(db_session, project) == "error"
 
 
 def test_repaired_project_returns_through_quarantine(app, client, project, db_session):

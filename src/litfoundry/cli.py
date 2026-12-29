@@ -262,13 +262,21 @@ def reconcile(data_root: str | None) -> None:
 
     try:
         engine = create_catalog_engine(root / "catalog.sqlite", require_existing=True)
+        reported = False
+
+        def report(line: str) -> None:
+            nonlocal reported
+            reported = True
+            click.echo(f"  {line}")
+
         try:
-            repairs = reconcile_projects(
-                WriteCoordinator(engine), root.resolve(), lambda line: click.echo(f"  {line}")
-            )
+            repairs = reconcile_projects(WriteCoordinator(engine), root.resolve(), report)
         finally:
             engine.dispose()
-        summary = f"{repairs} action(s) taken" if repairs else "No issues found"
+        if repairs:
+            summary = f"{repairs} action(s) taken"
+        else:
+            summary = "Nothing repaired, see above" if reported else "No issues found"
         click.echo(f"Reconciliation completed: {summary}")
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
@@ -333,7 +341,8 @@ def migrate(data_root: str | None, offline: bool) -> None:
                 "Another migration holds the migration marker. If it crashed, stop all "
                 "LitFoundry processes and run litfoundry recover --offline."
             ) from exc
-        process_lock.acquire(create=False)
+        if not process_lock.acquire(create=False):
+            raise RuntimeError("Recovery is running; try again when it has finished")
 
         version = get_catalogue_schema_version(catalog_path)
         expected = get_expected_catalogue_schema_version()
@@ -551,7 +560,10 @@ def migrate(data_root: str | None, offline: bool) -> None:
     finally:
         process_lock.release(unlink=False)
         if lock_acquired:
-            lock_path.unlink()
+            try:
+                lock_path.unlink(missing_ok=True)
+            except PermissionError:
+                pass  # Recovery has it open, and will remove it.
 
 
 @main.command("recover")
@@ -596,21 +608,20 @@ def recover(data_root: str | None, offline: bool) -> None:
                 with engine.begin() as conn:
                     cleared = conn.execute(text("DELETE FROM active_writers")).rowcount
                 click.echo(f"Cleared {cleared} abandoned write registration(s)")
+            if "system_leases" in tables:
+                columns = {c["name"] for c in inspect(engine).get_columns("system_leases")}
+                # Crashed maintenance would otherwise block writes until its leases expire.
+                release = "holder_id=NULL, expires_at=CURRENT_TIMESTAMP"
+                if "owner" in columns:
+                    release += ", owner=NULL, state='released'"
+                with engine.begin() as conn:
+                    released = conn.execute(
+                        text(f"UPDATE system_leases SET {release} WHERE holder_id IS NOT NULL")
+                    ).rowcount
+                click.echo(f"Released {released} maintenance lease(s)")
             if marker.exists():
-                owner = marker.read_text(encoding="utf-8").strip()
-                if "system_leases" in tables:
-                    columns = {c["name"] for c in inspect(engine).get_columns("system_leases")}
-                    # A crashed migration would otherwise block writes until its lease expires.
-                    release = "holder_id=NULL, expires_at=CURRENT_TIMESTAMP"
-                    if "owner" in columns:
-                        release += ", owner=NULL, state='released'"
-                    with engine.begin() as conn:
-                        conn.execute(
-                            text(f"UPDATE system_leases SET {release} WHERE holder_id=:owner"),
-                            {"owner": owner},
-                        )
                 marker_lock.release(unlink=False)
-                marker.unlink()
+                marker.unlink(missing_ok=True)
                 click.echo("Cleared the lock of an interrupted migration")
         finally:
             engine.dispose()

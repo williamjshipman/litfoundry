@@ -145,7 +145,7 @@ class WorkerLog:
 
     def release(self) -> None:
         """Let another worker use this name."""
-        self._lock.release()
+        self._lock.release(unlink=False)
 
 
 def claim_worker_log(data_root: Path) -> WorkerLog:

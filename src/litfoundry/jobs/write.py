@@ -203,6 +203,7 @@ class WriteCoordinator:
         """
         writer_id = str(uuid4())
         deadline = time.monotonic() + BARRIER_WAIT_TIMEOUT_SECONDS
+        reclaimed = False
         while True:
             try:
                 self._register_active_writer(
@@ -218,6 +219,13 @@ class WriteCoordinator:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
+            except RuntimeError as error:
+                # The writer in the way may have died, with no worker running to notice.
+                if reclaimed or str(error) not in ("PROJECT_BUSY", "RECORD_LOCKED"):
+                    raise
+                reclaimed = True
+                if not self.reclaim_abandoned_writers():
+                    raise
         try:
             yield
         finally:

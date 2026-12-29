@@ -245,19 +245,62 @@ class TestPermissionsGeneral:
 
 
 def test_icacls_removes_inherited_aces_before_explicit_grants(tmp_path):
-    """Fallback disables inheritance recursively before granting explicit access."""
+    """The root is restricted in one step, and everything inside then inherits from it."""
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "app.log").touch()
     with mock.patch("litfoundry.filesystem.subprocess.run") as run:
         _apply_windows_permissions_icacls_fallback(tmp_path)
-    commands = [call.args[0] for call in run.call_args_list]
-    assert commands[0] == ["icacls", str(tmp_path), "/inheritance:r", "/T"]
-    assert all("/grant" in command for command in commands[1:])
-    assert len(commands) == 4
+    reset, protect, *inherit = [call.args[0] for call in run.call_args_list]
+    assert reset == ["icacls", str(tmp_path), "/reset"]
+    assert protect[:4] == ["icacls", str(tmp_path), "/inheritance:r", "/grant:r"]
+    assert inherit == [
+        ["icacls", str(tmp_path / "logs"), "/reset"],
+        ["icacls", str(tmp_path / "logs" / "app.log"), "/reset"],
+    ]
     assert all(call.kwargs["check"] is True for call in run.call_args_list)
 
 
-@pytest.mark.parametrize("failed_command", [0, 1, 2, 3])
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_icacls_restricts_existing_files_and_keeps_them_readable(tmp_path):
+    """Without administrator rights, removing all access first locks the user out."""
+    import _winapi
+
+    import win32security
+
+    def icacls(path, *change):
+        command = ["icacls", str(path), *change]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+    root, outside = tmp_path / "root", tmp_path / "outside" / "other.txt"
+    nested = root / "logs" / "app.log"
+    for path in (nested, outside):
+        path.parent.mkdir(parents=True)
+        path.write_text("entry")
+        icacls(path, "/grant", "*S-1-1-0:F")
+    icacls(root, "/grant", "*S-1-1-0:(OI)(CI)F")
+    _winapi.CreateJunction(str(outside.parent), str(root / "link"))
+    before = icacls(outside)
+    _apply_windows_permissions_icacls_fallback(root)
+    (root / "link").rmdir()  # removes only the link
+    assert icacls(outside) == before
+    assert nested.read_text() == "entry"
+    user = win32security.LookupAccountName(None, os.environ["USERNAME"])[0]
+    expected = {"S-1-5-18", "S-1-5-32-544", win32security.ConvertSidToStringSid(user)}
+    for path in (root, nested.parent, nested):
+        dacl = win32security.GetFileSecurity(
+            str(path), win32security.DACL_SECURITY_INFORMATION
+        ).GetSecurityDescriptorDacl()
+        sids = {
+            win32security.ConvertSidToStringSid(dacl.GetAce(index)[2])
+            for index in range(dacl.GetAceCount())
+        }
+        assert sids == expected, path
+
+
+@pytest.mark.parametrize("failed_command", [0, 1, 2])
 def test_icacls_failure_does_not_fall_back_to_chmod(tmp_path, failed_command):
     """A failed mandatory ACL operation must prevent initialization."""
+    (tmp_path / "logs").mkdir()
     calls = [None] * failed_command + [subprocess.CalledProcessError(1, "icacls")]
     with (
         mock.patch("litfoundry.filesystem.subprocess.run", side_effect=calls) as run,
@@ -296,7 +339,7 @@ def test_icacls_grants_do_not_depend_on_the_windows_language(tmp_path):
     """Account names are translated, e.g. Administratoren; SIDs are not."""
     with mock.patch("litfoundry.filesystem.subprocess.run") as run:
         _apply_windows_permissions_icacls_fallback(tmp_path)
-    grants = [call.args[0][3] for call in run.call_args_list[1:]]
+    grants = run.call_args_list[1].args[0][4:]
     assert grants[1:] == ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
 
 

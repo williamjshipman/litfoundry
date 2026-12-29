@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,6 +33,9 @@ class Housekeeper:
         self.data_root = data_root
         self.coordinator = WriteCoordinator(engine)
         self.trash_retention = Config.trash_retention()
+        # Runs that maintenance interrupted, by the time recorded for them. Kept here
+        # because the catalogue cannot be changed during maintenance.
+        self._interrupted: dict[str, str] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -48,25 +52,53 @@ class Housekeeper:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            try:
-                self.run_due(datetime.now(timezone.utc))
-            except BarrierFrozen:
-                logger.debug("Housekeeping postponed during maintenance")
-            except Exception:
-                logger.exception("Housekeeping failed")
+            self.run_due(datetime.now(timezone.utc))
             self._stop.wait(POLL_SECONDS)
 
     def run_due(self, now: datetime) -> None:
-        """Run every task whose interval has passed."""
-        interval = self._revalidation_interval()
-        if interval is not None and self._claim("ad_revalidation", interval, now):
-            run_ad_revalidation(
-                self.coordinator, data_root=self.data_root, should_stop=self._stop.is_set
+        """Run every task whose interval has passed, whether or not another one fails."""
+        self._run("ad_revalidation", self._revalidation_interval, now, self._revalidate)
+        retention = self.trash_retention
+        if retention is not None:
+            self._run(
+                "trash_purge",
+                lambda: PURGE_INTERVAL,
+                now,
+                lambda: purge_trash(self.coordinator, self.data_root.resolve(), retention, now),
             )
-        if self.trash_retention is not None and self._claim("trash_purge", PURGE_INTERVAL, now):
-            purge_trash(self.coordinator, self.data_root.resolve(), self.trash_retention, now)
-        if self._claim("project_check", CHECK_INTERVAL, now):
-            check_projects(self.coordinator, self.data_root.resolve(), self._stop.is_set)
+        self._run(
+            "project_check",
+            lambda: CHECK_INTERVAL,
+            now,
+            lambda: check_projects(self.coordinator, self.data_root.resolve(), self._stop.is_set),
+        )
+
+    def _run(
+        self,
+        task: str,
+        get_interval: Callable[[], timedelta | None],
+        now: datetime,
+        action: Callable[[], object],
+    ) -> None:
+        """Run one task if it is due; without an interval it is switched off."""
+        try:
+            interval = get_interval()
+            if interval is None or not self._claim(task, interval, now):
+                return
+            try:
+                action()
+            except BarrierFrozen:
+                self._interrupted[task] = now.isoformat()
+                raise
+        except BarrierFrozen:
+            logger.debug("Housekeeping task %s postponed during maintenance", task)
+        except Exception:
+            logger.exception("Housekeeping task %s failed", task)
+
+    def _revalidate(self) -> None:
+        run_ad_revalidation(
+            self.coordinator, data_root=self.data_root, should_stop=self._stop.is_set
+        )
 
     def _revalidation_interval(self) -> timedelta | None:
         with Session(self.engine) as session:
@@ -83,10 +115,10 @@ class Housekeeper:
             value = conn.execute(
                 text("SELECT value FROM system_settings WHERE key = :key"), {"key": key}
             ).scalar()
+            if value is None or value == self._interrupted.get(task):
+                return True
             # A time in the future means the clock was corrected.
-            return value is None or not timedelta(0) <= now - datetime.fromisoformat(value) < (
-                interval
-            )
+            return not timedelta(0) <= now - datetime.fromisoformat(value) < interval
 
         with self.engine.connect() as conn:
             if not due(conn):

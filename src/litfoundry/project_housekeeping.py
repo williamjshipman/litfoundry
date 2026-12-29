@@ -100,6 +100,9 @@ def _remove_unfinished_projects(session: Session, root: Path, report: Callable[[
 
 def _trash_orphan_folders(session: Session, root: Path, report: Callable[[str], None]) -> int:
     repairs = 0
+    if not (root / "projects").is_dir():
+        report("Warning: the projects folder is missing")
+        return 0
     for path in sorted((root / "projects").iterdir()):
         if path.is_symlink() or not path.is_dir() or not _is_project_id(path.name):
             continue
@@ -186,15 +189,15 @@ def purge_trash(
     for project_id in expired:
         try:
             with coordinator.write_unit():
-                _purge_project(coordinator, root, project_id)
-            purged += 1
+                purged += _purge_project(coordinator, root, project_id)
         except (OSError, ValueError) as exc:
             # Left in trash and retried on the next run.
             logger.error(f"Could not purge trashed project {project_id}: {exc}")
     return purged
 
 
-def _purge_project(coordinator: WriteCoordinator, root: Path, project_id: str) -> None:
+def _purge_project(coordinator: WriteCoordinator, root: Path, project_id: str) -> bool:
+    """Remove one project, and return whether this call was the one that did."""
     with Session(coordinator.catalog_engine) as session:
         project = session.get(ProjectDirectory, project_id)
         if project is None or project.state_code != "deleting":
@@ -212,6 +215,13 @@ def _purge_project(coordinator: WriteCoordinator, root: Path, project_id: str) -
             folder.rename(purging)
         if purging.exists():
             shutil.rmtree(purging)
+        # Removing files can take long, so the catalogue is locked only now. Another
+        # worker may have finished the same purge meanwhile.
+        session.rollback()
+        session.execute(text("BEGIN IMMEDIATE"))
+        project = session.get(ProjectDirectory, project_id)
+        if project is None:
+            return False
         session.add(
             AuditEvent(
                 id=str(uuid4()),
@@ -232,3 +242,4 @@ def _purge_project(coordinator: WriteCoordinator, root: Path, project_id: str) -
         session.delete(project)
         session.commit()
     logger.info(f"Purged trashed project {project_id}")
+    return True

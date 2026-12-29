@@ -54,7 +54,14 @@ class ProcessLock:
         return True
 
     def release(self, *, unlink: bool = True) -> None:
-        """Release the lock, removing its file unless it is still needed."""
+        """Release the lock.
+
+        Args:
+            unlink: Remove the file too. Only for names that are never used again:
+                POSIX can remove a file that another process has just locked, and
+                the next process would then lock a new file with the same name.
+
+        """
         if self._fd is None:
             return
         fd, self._fd = self._fd, None
