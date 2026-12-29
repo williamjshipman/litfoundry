@@ -1,0 +1,2 @@
+# Keep vendored files byte-identical to their pinned upstream SHA-256 hashes.
+frontend/vendor/** -text -diff
