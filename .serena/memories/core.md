@@ -13,7 +13,7 @@
 
 ## Architecture
 
-- **Entry:** `litfoundry.cli:main` (Click groups: `init`, `serve`, `status`) → `create_app()` (Flask factory)
+- **Entry:** `litfoundry.cli:main` (Click commands: `init`, `supervise` (starts server and workers), `serve`, `worker`, `status`) → `create_app()` (Flask factory)
 - **DB:** Central `catalog.sqlite` + one `project.sqlite` per project (each in project folder)
 - **API:** Blueprints under `litfoundry.api.*`, versioned routes `/api/v1/*`
 - **Middleware:** ProxyFix (trusted IPs), host allowlist, CORS (dev only)

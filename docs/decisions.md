@@ -25,7 +25,7 @@ This document records architectural and design decisions made during the M1 plat
 ### WSGI Server
 - **Decision:** Use Waitress bound to loopback (`127.0.0.1:<port>`), with support for `server` and `workstation` modes via `LITFOUNDRY_RUN_MODE`.
 - **Rationale:** Pure Python WSGI server with no C extensions, portable, and prohibits non-loopback binds by design.
-- **Implementation:** `litfoundry serve` command.
+- **Implementation:** `litfoundry serve` command. Start an installation with `litfoundry supervise`, which runs it together with the background workers.
 
 ### Proxy Handling
 - **Decision:** Apply Werkzeug `ProxyFix` only for IPs listed in `LITFOUNDRY_TRUSTED_PROXIES` (empty by default).

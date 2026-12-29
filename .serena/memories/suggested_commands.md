@@ -18,11 +18,12 @@ pip install -e ".[dev]"
 ## Running the Application
 
 ```powershell
-# Start the server (default: 127.0.0.1:5080)
-litfoundry serve --mode server
+# Start the web server and its workers (default: 127.0.0.1:5080)
+# `litfoundry serve` starts the web server only, so status reports a failure
+litfoundry supervise --mode server
 
 # Or specify data root
-litfoundry serve --data-root C:\path\to\data --mode server
+litfoundry supervise --data-root C:\path\to\data --mode server
 
 # Check status
 litfoundry status

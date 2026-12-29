@@ -60,7 +60,11 @@ def init(data_root: str | None) -> None:
     help="Execution mode: server (behind proxy) or workstation (local only). Required.",
 )
 def serve(data_root: str | None, port: int, mode: str) -> None:
-    """Start the LitFoundry server."""
+    """Start the web server only, without background workers.
+
+    To start LitFoundry, use litfoundry supervise. Without a worker no jobs or
+    housekeeping run, and litfoundry status reports a failure.
+    """
     from litfoundry.server import start_server
 
     root = Path(data_root) if data_root else Config.get_default_data_root()
@@ -758,7 +762,7 @@ def worker(data_root: str | None) -> None:
     help="Number of worker processes (default: 4).",
 )
 def supervise(data_root: str | None, port: int, mode: str, workers: int) -> None:
-    """Start the supervisor process.
+    """Start LitFoundry: the web server and its workers.
 
     This is the main entry point for running LitFoundry with a managed
     server and worker pool. The supervisor restarts any crashed processes

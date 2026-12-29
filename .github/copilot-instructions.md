@@ -69,9 +69,11 @@ black src/ tests/
 ### Running the Application
 
 ```bash
-# Start the server
-litfoundry serve
+# Start the web server and its background workers
+litfoundry supervise --mode workstation
 
+# `litfoundry serve` starts the web server only; without a worker, no jobs run
+# and `litfoundry status` reports a failure.
 # This binds to 127.0.0.1:5080 and outputs the endpoint.
 # In development, use Caddy or access via http://127.0.0.1:5080 directly.
 ```
