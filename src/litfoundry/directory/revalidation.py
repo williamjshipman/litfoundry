@@ -116,8 +116,7 @@ def run_ad_revalidation(
             if reason:
                 unusable[user_id] = (sid, reason)
         except DirectorySearchError as exc:
-            # The directory answered, but not usefully for this one account.
-            last_answer = datetime.now(timezone.utc)
+            # Not a successful check: if every lookup fails, the grace period must run out.
             result["errors"].append(f"Could not check user {user_id}")
             logger.warning(f"AD revalidation could not check user {user_id}: {exc}")
         except (DirectoryBindError, DirectoryConnectionError) as exc:

@@ -18,7 +18,12 @@ from litfoundry.catalog import (
     RefreshToken,
     User,
 )
-from litfoundry.directory import DirectoryBindError, DirectoryClient, DirectoryConnectionError
+from litfoundry.directory import (
+    DirectoryBindError,
+    DirectoryClient,
+    DirectoryConnectionError,
+    DirectorySearchError,
+)
 from litfoundry.directory.revalidation import run_ad_revalidation
 from litfoundry.jobs.housekeeping import Housekeeper
 from litfoundry.jobs.worker import Worker
@@ -364,6 +369,22 @@ def test_one_unreadable_account_does_not_expire_everyone(
     result = revalidate(app, db_session)
     assert (len(result["errors"]), result["revoked_count"]) == (1, 0)
     assert success_age(db_session) < timedelta(minutes=1)
+
+
+def test_refused_lookups_do_not_extend_the_grace_period(
+    app, directory, provision, db_session, monkeypatch
+):
+    """Otherwise a service account without read access would keep every session alive."""
+    provision("jane", 1105)
+    provision("sam", 1106)
+
+    def refuse(self, **kwargs):
+        raise DirectorySearchError("insufficientAccessRights")
+
+    monkeypatch.setattr(DirectoryClient, "connect_and_search", refuse)
+    result = revalidate(app, db_session)
+    assert (len(result["errors"]), result["revoked_count"]) == (2, 0)
+    assert success_age(db_session) > timedelta(minutes=29)
 
 
 def test_outage_stops_at_the_first_failure_and_revokes_nobody(
