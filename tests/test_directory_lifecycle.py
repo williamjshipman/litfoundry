@@ -7,7 +7,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from ldap3 import MOCK_SYNC, NONE, Connection, Server
+from ldap3 import (
+    MOCK_SYNC,
+    NONE,
+    Connection,
+    Server,
+    get_config_parameter,
+    set_config_parameter,
+)
 from ldap3.core.exceptions import LDAPSocketOpenError
 
 import litfoundry.directory.client as directory_client
@@ -95,7 +102,12 @@ def directory(app, client, admin_user_local, db_session, monkeypatch):
     config.enabled = True
     config.last_directory_success_at = datetime.now(timezone.utc) - timedelta(minutes=30)
     db_session.commit()
-    return fake
+    # The mock server reads binary filters in the console's encoding, so on Windows it
+    # would not find anyone by SID. The bytes sent to a real server don't depend on it.
+    console_encoding = get_config_parameter("DEFAULT_CLIENT_ENCODING")
+    set_config_parameter("DEFAULT_CLIENT_ENCODING", "utf-8")
+    yield fake
+    set_config_parameter("DEFAULT_CLIENT_ENCODING", console_encoding)
 
 
 @pytest.fixture
